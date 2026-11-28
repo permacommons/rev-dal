@@ -219,6 +219,47 @@ The DAL provides `Model.loadManyRelated()` for efficiently loading direct relati
 and many-to-many associations through junction tables. This is especially useful
 when hydrating lists of records with their related data (the "N+1 query" problem).
 
+### Filtering relation history
+
+In a `getJoin()` relation's `_apply` callback, use `filterWhere()` for
+persisted fields and `revisionData()` for revision metadata. The callback's
+`ops` provides the same comparison operators as a root query. Declare a typed
+relation target in the manifest to check field names and predicate values.
+Declare `hasRevisions: true` on revisioned relations. `includeStale()` includes
+archived rows and `includeDeleted()` includes deleted rows. Each option
+controls its own guard.
+
+```typescript
+const authors = await Author.filterWhere({}).getJoin({
+  edits: {
+    _apply: qb => qb.includeStale()
+      .revisionData({ _revDate: qb.ops.lte(cutoff) })
+      .whereExists(Revert, {
+        not: true,
+        filterWhere: { confirmed: true },
+        correlate: [
+          ['pageId', '=', 'pageId'],
+          ['revertedAt', '>', '_revDate'],
+          ['restoredBefore', '<', '_revDate'],
+        ],
+      })
+      .asc('_revDate')
+      .limit(5),
+  },
+});
+```
+
+`whereExists()` also works on root `filterWhere()` queries. Each comparison
+lists the inner model's field, a comparison operator, and the outer model's
+field. Use `{ coalesce: ['_oldRevOf', 'id'] }` on either side when current and
+archived rows need a shared document key. The inner model's own revision
+guards apply unless you opt out through `includeStale` or `includeDeleted`.
+
+Filters and existence checks run before the related-row limit. With a limit,
+the DAL batches parent keys in one PostgreSQL query and uses an ordered lateral
+limit for each key. An index starting with the relation key and then the order
+column can let PostgreSQL stop scanning once it finds enough qualifying rows.
+
 ### Basic Usage
 
 ```ts

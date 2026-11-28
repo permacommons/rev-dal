@@ -68,6 +68,38 @@ const Notification = referenceModel({
     { name: 'actors', target: () => Actor, sourceKey: 'actorId', cardinality: 'many' },
   ],
 } as const satisfies ModelManifest);
+const Author = referenceModel({
+  tableName: 'authors',
+  hasRevisions: false,
+  schema: { id: types.string().required() },
+  relations: [
+    {
+      name: 'edits',
+      target: () => Page,
+      targetColumn: '_rev_user',
+      cardinality: 'many',
+      hasRevisions: true,
+    },
+  ],
+} as const satisfies ModelManifest);
+Author.filterWhere({}).getJoin({
+  edits: {
+    _apply(qb) {
+      qb.filterWhere({ body: qb.ops.like('edit%') });
+      qb.revisionData({ _revDate: qb.ops.lte(new Date()) });
+      // @ts-expect-error Revision metadata uses its typed value
+      qb.revisionData({ _revDate: 'today' });
+      // @ts-expect-error Batch targets reject unknown field names
+      qb.filterWhere({ title: 'unknown' });
+      qb.whereExists(Page, { correlate: [['_oldRevOf', '=', 'id']] });
+      // @ts-expect-error Correlated fields must be present on their respective model
+      qb.whereExists(Page, { correlate: [['_oldRevOf', '=', 'unknown']] });
+      return qb.includeStale().asc('_revDate').limit(5);
+    },
+  },
+});
+// @ts-expect-error The inner model does not declare this field
+Author.filterWhere({}).whereExists(Page, { correlate: [['otherId', '=', 'id']] });
 const projections = Notification.filterWhere({})
   .orderBy('id')
   .limit(10)

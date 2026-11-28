@@ -1,5 +1,6 @@
 import { cloneRowValue } from './clone.js';
 import { convertPostgreSQLError } from './errors.js';
+import { createOperators, isOperatorToken } from './filter-operator.js';
 import type Model from './model.js';
 import type { ModelRuntime } from './model.js';
 import type {
@@ -8,10 +9,14 @@ import type {
   DeleteOptions,
   FilteredUpdateOptions,
   FilteredUpdateResult,
+  FilterWhereLiteral,
+  FilterWhereOperators,
   JsonObject,
   ModelConstructor,
   ModelInstance,
+  PersistedModelData,
   ProjectedQuery,
+  RevisionFieldMap,
 } from './model-types.js';
 import { debug } from './runtime.js';
 import { assertTransactionClient, type QueryExecutor } from './transaction.js';
@@ -131,7 +136,12 @@ interface TuplePredicate extends JsonObject {
   values: readonly [string, string];
 }
 
-type Predicate = BasicPredicate | GroupPredicate | RawPredicate | TuplePredicate;
+interface ExistsPredicate extends JsonObject {
+  type: 'exists';
+  correlation: CorrelationSpec;
+}
+
+type Predicate = BasicPredicate | GroupPredicate | RawPredicate | TuplePredicate | ExistsPredicate;
 
 interface RelationJoinInfo extends JsonObject {
   type: 'through' | 'direct';
@@ -165,6 +175,47 @@ interface JoinApplySpec {
   without: string[];
   order: Array<{ field: string; direction: SortDirection }>;
   limit: number | null;
+  includeStale: boolean;
+  includeDeleted: boolean;
+  revisionFilters: Array<{ field: string; value: unknown }>;
+  correlations: CorrelationSpec[];
+}
+
+type CorrelationSpec = {
+  model: { tableName: string };
+  options: CorrelatedQueryOptions<JsonObject, JsonObject>;
+};
+
+type BatchLiteral<Data extends JsonObject> = {
+  [Field in keyof Data]?:
+    | FilterWhereLiteral<Data, FilterWhereOperators<Data>>[Field]
+    | readonly NonNullable<Data[Field]>[]
+    | null;
+};
+
+const correlationOperators = ['=', '<>', '<', '<=', '>', '>=', 'IS NOT DISTINCT FROM'] as const;
+type CorrelationOperator = (typeof correlationOperators)[number];
+type CorrelationFields<Data> = Extract<keyof (Data & RevisionFieldMap), string>;
+type CorrelationField<Data> =
+  | CorrelationFields<Data>
+  | {
+      coalesce: readonly [
+        CorrelationFields<Data>,
+        CorrelationFields<Data>,
+        ...CorrelationFields<Data>[],
+      ];
+    };
+
+export interface CorrelatedQueryOptions<Inner extends JsonObject, Outer extends JsonObject> {
+  correlate: readonly [
+    readonly [CorrelationField<Inner>, CorrelationOperator, CorrelationField<Outer>],
+    ...(readonly [CorrelationField<Inner>, CorrelationOperator, CorrelationField<Outer>])[],
+  ];
+  filterWhere?: BatchLiteral<Inner>;
+  revisionData?: BatchLiteral<RevisionFieldMap>;
+  includeStale?: boolean;
+  includeDeleted?: boolean;
+  not?: boolean;
 }
 
 /** Column names that are safe to interpolate into SQL. */
@@ -196,28 +247,64 @@ function recordJoinApply(applyFn: unknown): JoinApplySpec | null {
     return null;
   }
 
-  const spec: JoinApplySpec = { filters: [], without: [], order: [], limit: null };
+  const spec: JoinApplySpec = {
+    filters: [],
+    revisionFilters: [],
+    without: [],
+    order: [],
+    limit: null,
+    includeStale: false,
+    includeDeleted: false,
+    correlations: [],
+  };
 
-  const addFilter = (literal: Record<string, unknown>): JoinApplyBuilder => {
+  const recordFilters = (
+    literal: Record<string, unknown>,
+    destination: JoinApplySpec['filters']
+  ) => {
     if (!literal || typeof literal !== 'object' || Array.isArray(literal)) {
       throw new TypeError('_apply filterWhere() expects an object of field values.');
     }
     for (const [field, value] of Object.entries(literal)) {
       if (value === undefined) continue;
-      if (!isJoinFilterValue(value)) {
+      if (!isJoinFilterValue(value) && !isOperatorToken(value)) {
         throw new TypeError(
           `_apply filterWhere() supports plain values, null and arrays; '${field}' has an ` +
-            'unsupported value (operator helpers are not supported in joins).'
+            'unsupported value.'
         );
       }
-      spec.filters.push({ field, value });
+      destination.push({ field, value });
     }
-    return builder;
   };
 
   const builder: JoinApplyBuilder = {
-    filterWhere: addFilter,
-    filter: addFilter,
+    ops: createOperators<JsonObject & RevisionFieldMap>(),
+    filterWhere(literal) {
+      recordFilters(literal, spec.filters);
+      return this;
+    },
+    filter(literal) {
+      return this.filterWhere(literal);
+    },
+    revisionData(literal) {
+      recordFilters(literal, spec.revisionFilters);
+      return this;
+    },
+    includeStale() {
+      spec.includeStale = true;
+      return this;
+    },
+    includeDeleted() {
+      spec.includeDeleted = true;
+      return this;
+    },
+    whereExists(model, options) {
+      spec.correlations.push({
+        model,
+        options: options as CorrelatedQueryOptions<JsonObject, JsonObject>,
+      });
+      return this;
+    },
     without(fields) {
       spec.without.push(...(Array.isArray(fields) ? fields : [fields]));
       return builder;
@@ -252,14 +339,22 @@ function recordJoinApply(applyFn: unknown): JoinApplySpec | null {
  * - `limit` - cap the number of related records per parent row
  * - `orderBy` / `asc` / `desc` - sort related records
  */
-export interface JoinApplyBuilder {
-  filterWhere(literal: Record<string, unknown>): JoinApplyBuilder;
-  filter(literal: Record<string, unknown>): JoinApplyBuilder;
-  without(fields: string | string[]): JoinApplyBuilder;
-  limit(count: number): JoinApplyBuilder;
-  orderBy(field: string, direction?: 'ASC' | 'DESC'): JoinApplyBuilder;
-  asc(field: string): JoinApplyBuilder;
-  desc(field: string): JoinApplyBuilder;
+export interface JoinApplyBuilder<Data extends JsonObject = JsonObject> {
+  readonly ops: FilterWhereOperators<Data & RevisionFieldMap>;
+  filterWhere(literal: BatchLiteral<Data>): this;
+  filter(literal: BatchLiteral<Data>): this;
+  revisionData(literal: BatchLiteral<RevisionFieldMap>): this;
+  includeStale(): this;
+  includeDeleted(): this;
+  whereExists<Target extends { tableName: string }>(
+    model: Target,
+    options: CorrelatedQueryOptions<PersistedModelData<Target>, Data>
+  ): this;
+  without(fields: string | string[]): this;
+  limit(count: number): this;
+  orderBy(field: CorrelationFields<Data>, direction?: 'ASC' | 'DESC'): this;
+  asc(field: CorrelationFields<Data>): this;
+  desc(field: CorrelationFields<Data>): this;
 }
 
 /**
@@ -392,6 +487,17 @@ class QueryBuilder<
 
   forUpdate(): this {
     this._forUpdate = true;
+    return this;
+  }
+
+  whereExists<Target extends { tableName: string }>(
+    model: Target,
+    options: CorrelatedQueryOptions<PersistedModelData<Target>, TData>
+  ): this {
+    this._where.push({
+      type: 'exists',
+      correlation: { model, options: options as CorrelationSpec['options'] },
+    });
     return this;
   }
 
@@ -1350,6 +1456,128 @@ class QueryBuilder<
     return column;
   }
 
+  _batchRevisionGuards(
+    alias: string,
+    revisioned: boolean,
+    options: { includeStale?: boolean; includeDeleted?: boolean }
+  ): string[] {
+    if (!revisioned) return [];
+    const guards: string[] = [];
+    if (!options.includeStale) guards.push(`${alias}._old_rev_of IS NULL`);
+    if (!options.includeDeleted) guards.push(`${alias}._rev_deleted IS NOT TRUE`);
+    return guards;
+  }
+
+  _batchFilterSql(
+    entries: Array<{ field: string; value: unknown }>,
+    alias: string,
+    resolve: (field: string) => string,
+    params: unknown[]
+  ): string[] {
+    const getNextPlaceholder = () => `$${params.length + 1}`;
+    return entries.flatMap(({ field, value }) => {
+      if (value === undefined) return [];
+      const column = resolve(field);
+      const reference = `${alias}.${quoteIdentifier(column)}`;
+      if (isOperatorToken(value)) {
+        const predicate = value.build({
+          builder: this as unknown as QueryBuilder,
+          field: reference,
+          mutate: false,
+        });
+        const sql = this._renderPredicate(predicate, {
+          qualifyColumns: true,
+          defaultTable: alias,
+          getNextPlaceholder,
+          params,
+        });
+        return sql ? [sql] : [];
+      }
+      if (!isJoinFilterValue(value))
+        throw new TypeError(`Unsupported batch filter for '${field}'.`);
+      if (column === '_rev_deleted' && value === false) return [`${reference} IS NOT TRUE`];
+      if (value === null) return [`${reference} IS NULL`];
+      const placeholder = getNextPlaceholder();
+      params.push(value);
+      return [
+        Array.isArray(value)
+          ? `${reference} = ANY(${placeholder})`
+          : `${reference} = ${placeholder}`,
+      ];
+    });
+  }
+
+  _correlationColumn(
+    model: NonNullable<ReturnType<QueryBuilder['_getRelatedModel']>>,
+    field: string
+  ): string {
+    if (!Object.hasOwn(model.schema, field) || model.schema[field].isVirtual) {
+      throw new TypeError(
+        `Correlation requires a persisted field on '${model.tableName}'; received '${field}'.`
+      );
+    }
+    return model._getDbFieldName(field);
+  }
+
+  _correlationExpression(
+    model: NonNullable<ReturnType<QueryBuilder['_getRelatedModel']>>,
+    alias: string,
+    field: CorrelationField<JsonObject>
+  ): string {
+    const column = (name: string) =>
+      `${alias}.${quoteIdentifier(this._correlationColumn(model, name))}`;
+    if (typeof field === 'string') return column(field);
+    if (!field || !Array.isArray(field.coalesce) || field.coalesce.length < 2) {
+      throw new TypeError('Correlation coalesce requires at least two field names.');
+    }
+    return `COALESCE(${field.coalesce.map(column).join(', ')})`;
+  }
+
+  _existenceSql(
+    correlation: CorrelationSpec,
+    outerModel: ReturnType<QueryBuilder['_getRelatedModel']>,
+    outerAlias: string,
+    index: number,
+    params: unknown[]
+  ): string {
+    const { model, options } = correlation;
+    const innerModel = this._getModelRegistry()?.get(model.tableName);
+    if (!outerModel || !innerModel)
+      throw new TypeError('Correlated queries require registered models.');
+    if (!Array.isArray(options.correlate) || options.correlate.length === 0) {
+      throw new TypeError('Correlated queries require at least one field comparison.');
+    }
+    const innerAlias = `_correlated_${index}`;
+    const resolve = (field: string) => this._correlationColumn(innerModel, field);
+    const clauses = options.correlate.map(([inner, operator, outer]) => {
+      if (!correlationOperators.includes(operator))
+        throw new TypeError('Invalid correlation operator.');
+      return [
+        this._correlationExpression(innerModel, innerAlias, inner),
+        operator,
+        this._correlationExpression(outerModel, outerAlias, outer),
+      ].join(' ');
+    });
+    const revisioned = Object.hasOwn(innerModel.schema, '_revID');
+    if (!revisioned && options.revisionData)
+      throw new TypeError('revisionData() requires revision tracking.');
+    clauses.push(...this._batchRevisionGuards(innerAlias, revisioned, options));
+    const filters = [
+      ...Object.entries(options.filterWhere ?? {}),
+      ...Object.entries(options.revisionData ?? {}),
+    ];
+    clauses.push(
+      ...this._batchFilterSql(
+        filters.map(([field, value]) => ({ field, value })),
+        innerAlias,
+        resolve,
+        params
+      )
+    );
+    const table = innerModel.tableName.split('.').map(quoteIdentifier).join('.');
+    return `${options.not ? 'NOT ' : ''}EXISTS (SELECT 1 FROM ${table} ${innerAlias} WHERE ${clauses.join(' AND ')})`;
+  }
+
   /**
    * Build the batch query that loads a relation for a set of parent rows.
    *
@@ -1373,10 +1601,7 @@ class QueryBuilder<
     const targetAlias = `${relationName}_target`;
     const throughAlias = `${relationName}_through`;
     const joinSourceAlias = '_join_source_id';
-    const relatedModel = this._getRelatedModel(relationName, joinInfo) as {
-      _getDbFieldName?: (field: string) => string;
-      getSafeColumnNames?: () => string[];
-    } | null;
+    const relatedModel = this._getRelatedModel(relationName, joinInfo);
     const resolve = (field: string) => this._resolveJoinColumn(relatedModel, relationName, field);
 
     // Columns: the related model's safe columns minus `without`; fall back to
@@ -1407,24 +1632,23 @@ class QueryBuilder<
       from += ` JOIN ${joinInfo.joinTable} ${throughAlias} ON ${throughAlias}.${joinInfo.joinTableTargetColumn} = ${targetAlias}.${joinInfo.targetColumn}`;
     }
 
-    const whereClauses = [`${sourceExpr} = ANY($1)`];
-    if (joinInfo.hasRevisions) {
-      whereClauses.push(`${targetAlias}._old_rev_of IS NULL`);
+    const whereClauses = this._batchRevisionGuards(targetAlias, joinInfo.hasRevisions, spec ?? {});
+    if (spec) {
+      if (spec.revisionFilters.length && !joinInfo.hasRevisions) {
+        throw new TypeError('revisionData() requires a revisioned relation.');
+      }
       whereClauses.push(
-        `(${targetAlias}._rev_deleted IS NULL OR ${targetAlias}._rev_deleted = false)`
+        ...this._batchFilterSql(
+          [...spec.filters, ...spec.revisionFilters],
+          targetAlias,
+          resolve,
+          params
+        )
       );
-    }
-
-    for (const { field, value } of spec?.filters ?? []) {
-      const column = `${targetAlias}.${resolve(field)}`;
-      if (resolve(field) === '_rev_deleted' && value === false) {
-        whereClauses.push(`(${column} IS NULL OR ${column} = false)`);
-      } else if (value === null) {
-        whereClauses.push(`${column} IS NULL`);
-      } else if (Array.isArray(value)) {
-        whereClauses.push(`${column} = ANY(${nextParam(value)})`);
-      } else {
-        whereClauses.push(`${column} = ${nextParam(value)}`);
+      for (const [index, correlation] of spec.correlations.entries()) {
+        whereClauses.push(
+          this._existenceSql(correlation, relatedModel, targetAlias, index, params)
+        );
       }
     }
 
@@ -1433,17 +1657,22 @@ class QueryBuilder<
       .join(', ');
 
     const columns = [...selectList, `${sourceExpr} AS ${joinSourceAlias}`];
-    const where = ` WHERE ${whereClauses.join(' AND ')}`;
+    const order = orderSql ? ` ORDER BY ${orderSql}` : '';
+    const where = (sourceFilter: string) =>
+      ` WHERE ${[sourceFilter, ...whereClauses].join(' AND ')}`;
     let query: string;
 
     if (spec?.limit !== null && spec?.limit !== undefined) {
-      // Limit per parent: rank each parent's related rows, keep the first n
-      const rank = `ROW_NUMBER() OVER (PARTITION BY ${sourceExpr}${orderSql ? ` ORDER BY ${orderSql}` : ''}) AS ${JOIN_RANK_ALIAS}`;
+      // The empty array supplies the source column's PostgreSQL type without reading any rows.
+      const sources = `unnest(COALESCE($1, ARRAY(SELECT ${sourceExpr} ${from} WHERE FALSE)))`;
+      const rank = `ROW_NUMBER() OVER (${order.trimStart()}) AS ${JOIN_RANK_ALIAS}`;
       query =
-        `SELECT * FROM (SELECT ${[...columns, rank].join(', ')} ${from}${where}) AS _join_ranked ` +
-        `WHERE ${JOIN_RANK_ALIAS} <= ${nextParam(spec.limit)} ORDER BY ${JOIN_RANK_ALIAS}`;
+        `SELECT _batch.* FROM ${sources} WITH ORDINALITY AS _parents(source, ordinal) ` +
+        `CROSS JOIN LATERAL (SELECT ${[...columns, rank].join(', ')} ${from}` +
+        `${where(`${sourceExpr} = _parents.source`)}${order} LIMIT ${nextParam(spec.limit)}) AS _batch ` +
+        `ORDER BY _parents.ordinal, _batch.${JOIN_RANK_ALIAS}`;
     } else {
-      query = `SELECT ${columns.join(', ')} ${from}${where}${orderSql ? ` ORDER BY ${orderSql}` : ''}`;
+      query = `SELECT ${columns.join(', ')} ${from}${where(`${sourceExpr} = ANY($1)`)}${order}`;
     }
 
     return { query, params, joinSourceAlias, omitAfterQuery };
@@ -2061,12 +2290,11 @@ class QueryBuilder<
     }
 
     const params: unknown[] = [];
-    let nextIndex = 1;
 
     const context = {
       qualifyColumns,
       defaultTable: this.tableName,
-      getNextPlaceholder: () => `$${nextIndex++}`,
+      getNextPlaceholder: () => `$${params.length + 1}`,
       params,
     };
 
@@ -2079,7 +2307,7 @@ class QueryBuilder<
     }
 
     this._params = params;
-    this._paramIndex = nextIndex;
+    this._paramIndex = params.length + 1;
 
     return {
       sql: fragments.join(' AND '),
@@ -2109,10 +2337,17 @@ class QueryBuilder<
 
     if (predicate.type === 'tuple') {
       const placeholders = predicate.values.map(value => {
+        const placeholder = context.getNextPlaceholder();
         context.params.push(value);
-        return context.getNextPlaceholder();
+        return placeholder;
       });
       return `(${predicate.columns.join(', ')}) ${predicate.operator} (${placeholders.join(', ')})`;
+    }
+
+    if (predicate.type === 'exists') {
+      const outerModel = this._getModelRegistry()?.get(this.tableName) ?? null;
+      const outer = this.tableName.split('.').map(quoteIdentifier).join('.');
+      return this._existenceSql(predicate.correlation, outerModel, outer, 0, context.params);
     }
 
     if (predicate.type === 'raw' && predicate.sql) {

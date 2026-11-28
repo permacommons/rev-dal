@@ -109,6 +109,15 @@ type InferToOneData<Manifest extends ModelManifest> = {
     : never]: Relation extends { target: () => infer Target } ? PersistedModelData<Target> : never;
 };
 
+type InferBatchData<Manifest extends ModelManifest> = {
+  [Relation in NonNullable<Manifest['relations']>[number] as Relation extends {
+    name: infer Name extends string;
+    target: () => unknown;
+  }
+    ? Name
+    : never]: Relation extends { target: () => infer Target } ? PersistedModelData<Target> : never;
+};
+
 /**
  * Infer persisted data fields from the schema definition.
  */
@@ -170,7 +179,8 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       VersionedModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
         ExtractInstanceMethods<Manifest>,
       InferRelationNames<Manifest>,
-      InferToOneData<Manifest>
+      InferToOneData<Manifest>,
+      InferBatchData<Manifest>
     > &
       ExtractStaticMethods<Manifest> &
       CreateFromRowStatic<Manifest>
@@ -180,7 +190,8 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       ModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
         ExtractInstanceMethods<Manifest>,
       InferRelationNames<Manifest>,
-      InferToOneData<Manifest>
+      InferToOneData<Manifest>,
+      InferBatchData<Manifest>
     > &
       ExtractStaticMethods<Manifest> &
       CreateFromRowStatic<Manifest>;
