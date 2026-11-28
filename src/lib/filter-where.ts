@@ -508,6 +508,16 @@ class FilterWhereBuilder<
     return this;
   }
 
+  withTransaction(transaction: Parameters<QueryBuilder['withTransaction']>[0]): this {
+    this._builder.withTransaction(transaction);
+    return this;
+  }
+
+  forUpdate(): this {
+    this._builder.forUpdate();
+    return this;
+  }
+
   select<
     const Fields extends readonly [
       Extract<keyof SelectableData<TData, TInstance>, string>,

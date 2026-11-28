@@ -5,6 +5,7 @@ import { convertPostgreSQLError, DocumentNotFound, RevisionConflictError } from 
 import type {
   DataAccessLayer,
   DeleteOptions,
+  GetOptions,
   InsertIfAbsentOptions,
   JsonObject,
   ModelConstructor,
@@ -13,6 +14,7 @@ import type {
   ModelViewBuilder,
   ModelViewDefinition,
   ModelViewFetchOptions,
+  ReadOptions,
   RevisionActor,
   RevisionMetadata,
   SaveOptions,
@@ -36,10 +38,6 @@ export interface ModelSchemaField<TValue = unknown> {
   defaultValue?: TValue | (() => TValue);
   getDefault?: () => TValue;
 }
-
-type GetOptions = JsonObject & {
-  includeSensitive?: string[];
-};
 
 /**
  * Normalised schema map used by the DAL. Keys are camelCase property names,
@@ -904,9 +902,10 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     id: string,
     options: GetOptions = {}
   ): Promise<Model<TData, TVirtual>> {
-    // Extract includeSensitive option, rest are join options
-    const { includeSensitive, ...joinOptions } = options;
+    const { includeSensitive, transaction, forUpdate, ...joinOptions } = options;
     const builder = this.filterWhere({}).includeDeleted().includeStale();
+    if (transaction != null) builder.withTransaction(transaction);
+    if (forUpdate) builder.forUpdate();
     const idField = 'id' as Extract<keyof TData, string>;
 
     if (isUUID.v4(id)) {
@@ -940,12 +939,20 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
   static async getAll<
     TData extends JsonObject = JsonObject,
     TVirtual extends JsonObject = JsonObject,
-  >(this: ModelRuntime<TData, TVirtual>, ...ids: string[]): Promise<Array<Model<TData, TVirtual>>> {
+  >(
+    this: ModelRuntime<TData, TVirtual>,
+    first?: string | ReadOptions,
+    ...remainingIds: string[]
+  ): Promise<Array<Model<TData, TVirtual>>> {
+    const options = typeof first === 'object' ? first : undefined;
+    const ids = typeof first === 'string' ? [first, ...remainingIds] : remainingIds;
     if (ids.length === 0) {
       return [];
     }
 
     const builder = this.filterWhere({}).includeDeleted().includeStale();
+    if (options?.transaction != null) builder.withTransaction(options.transaction);
+    if (options?.forUpdate) builder.forUpdate();
     const idField = 'id' as Extract<keyof TData, string>;
     const cast = ids.length > 0 && ids.every(id => isUUID.v4(id)) ? 'uuid[]' : undefined;
 

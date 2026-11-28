@@ -112,6 +112,18 @@ or grouping columns are added implicitly. Use
 views continue to project hydrated models in JavaScript and do not reduce SQL
 result columns.
 
+### Transaction-bound reads
+
+Use `withTransaction(transaction)` on a query builder before executing or
+projecting the query. Model rows, projections, aggregates, and batch joins
+use that client and see writes already made in the same transaction.
+`Model.get(id, { transaction })` and `Model.getAll({ transaction }, ...ids)`
+also accept a client.
+
+To lock matching root rows until the transaction ends, chain `forUpdate()`
+or pass `forUpdate: true` to `get()` or `getAll()`. A locking read requires a
+client from an active transaction and works with projections.
+
 ### Deleting records
 
 See [Revisions](revisions.md) for soft deletion and transaction behavior.

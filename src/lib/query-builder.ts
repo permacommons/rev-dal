@@ -11,6 +11,7 @@ import type {
   ProjectedQuery,
 } from './model-types.js';
 import { debug } from './runtime.js';
+import { assertTransactionClient, type QueryExecutor } from './transaction.js';
 import { NumberType } from './type.js';
 
 type PredicateValue = unknown;
@@ -334,6 +335,8 @@ class QueryBuilder<
   _joinSpecs?: Array<Record<string, unknown>>;
   _simpleJoins?: Record<string, RelationJoinInfo>;
   _complexJoins?: Record<string, ComplexJoinSpec>;
+  _transaction?: QueryExecutor;
+  _forUpdate = false;
 
   constructor(
     modelClass: QueryModel<TData, TVirtual, TInstance, TRelations>,
@@ -363,6 +366,18 @@ class QueryBuilder<
    */
   includeSensitive(fields: string | string[]): this {
     this._includeSensitive = Array.isArray(fields) ? fields : [fields];
+    return this;
+  }
+
+  withTransaction(transaction: QueryExecutor): this {
+    assertTransactionClient(transaction);
+    if (!transaction) throw new TypeError('withTransaction() requires a transaction client.');
+    this._transaction = transaction;
+    return this;
+  }
+
+  forUpdate(): this {
+    this._forUpdate = true;
     return this;
   }
 
@@ -405,7 +420,7 @@ class QueryBuilder<
     const dal = this.dal;
     const execute = async ({ sql, params }: { sql: string; params: unknown[] }) => {
       try {
-        const result = await dal.query(sql, cloneRowValue(params));
+        const result = await dal.query(sql, cloneRowValue(params), snapshot._transaction);
         return result.rows.map(row =>
           Object.freeze(Object.fromEntries(selected.map(field => [field, row[field]])))
         );
@@ -995,7 +1010,7 @@ class QueryBuilder<
       }
 
       const { sql, params } = this._buildSelectQuery();
-      const result = await this.dal.query(sql, params);
+      const result = await this.dal.query(sql, params, this._transaction);
 
       // Process results with simple joins
       return await this._processResults(result.rows as Record<string, unknown>[]);
@@ -1045,7 +1060,7 @@ class QueryBuilder<
   async _runWithComplexJoins(): Promise<TInstance[]> {
     // First get the main results
     const mainQuery = this._buildSelectQuery();
-    const mainResult = await this.dal.query(mainQuery.sql, mainQuery.params);
+    const mainResult = await this.dal.query(mainQuery.sql, mainQuery.params, this._transaction);
     const mainRows = await this._processResults(mainResult.rows as Record<string, unknown>[]);
 
     // Process each complex join
@@ -1094,7 +1109,7 @@ class QueryBuilder<
       spec
     );
 
-    const relatedResult = await this.dal.query(query, params);
+    const relatedResult = await this.dal.query(query, params, this._transaction);
     let relatedRows = (relatedResult.rows || []) as Array<Record<string, unknown>>;
 
     if (omitAfterQuery.length) {
@@ -1508,9 +1523,10 @@ class QueryBuilder<
    * @returns {Promise<number>} Result count
    */
   async count(): Promise<number> {
+    if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       const { sql, params } = this._buildCountQuery();
-      const result = await this.dal.query(sql, params);
+      const result = await this.dal.query(sql, params, this._transaction);
 
       const [row] = result.rows as Array<{ count?: string | number }>;
       return Number.parseInt(String(row?.count ?? '0'), 10);
@@ -1537,13 +1553,14 @@ class QueryBuilder<
    * @returns Numeric aggregate result or `null` when no rows match.
    */
   async _aggregateFunction(func: 'AVG' | 'SUM' | 'MIN' | 'MAX', field: string) {
+    if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       const column =
         typeof field === 'string' && (field.includes('.') || field.includes('('))
           ? field
           : `${this.tableName}.${field}`;
       const { sql, params } = this._buildAggregateQuery(func, column);
-      const result = await this.dal.query(sql, params);
+      const result = await this.dal.query(sql, params, this._transaction);
       const value = result.rows[0]?.value;
       if (value === null || value === undefined) {
         return null;
@@ -1576,6 +1593,7 @@ class QueryBuilder<
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options: { aggregateField?: string } = {}
   ): Promise<Map<string, number>> {
+    if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       if (this._groupBy.length === 0) {
         throw new Error('aggregateGrouped requires groupBy() to be called first');
@@ -1601,7 +1619,7 @@ class QueryBuilder<
         func === 'COUNT' ? `COUNT(${aggregateColumn})` : `${func}(${aggregateColumn})`;
 
       const { sql, params } = this._buildGroupedAggregateQuery(aggregateExpr);
-      const result = await this.dal.query(sql, params);
+      const result = await this.dal.query(sql, params, this._transaction);
 
       const resultMap = new Map<string, number>();
       for (const row of result.rows as Array<{
@@ -2059,6 +2077,12 @@ class QueryBuilder<
     if (this._offset !== null) {
       params.push(this._offset);
       query += ` OFFSET $${params.length}`;
+    }
+
+    if (this._forUpdate) {
+      if (!this._transaction) throw new TypeError('forUpdate() requires a transaction client.');
+      const relation = this.tableName.split('.').at(-1);
+      query += ` FOR UPDATE OF ${relation}`;
     }
 
     return { sql: query, params };

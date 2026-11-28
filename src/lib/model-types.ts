@@ -103,7 +103,11 @@ export interface RevisionActor {
   id: string;
 }
 
-export interface GetOptions extends JsonObject {
+export interface ReadOptions extends TransactionOptions {
+  forUpdate?: boolean;
+}
+
+export interface GetOptions extends JsonObject, ReadOptions {
   includeSensitive?: string[];
 }
 
@@ -360,6 +364,8 @@ export interface ModelQueryBuilder<
 > extends PromiseLike<TInstance[]> {
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
+  withTransaction(transaction: PoolClient): this;
+  forUpdate(): this;
   includeSensitive(
     fields: string | string[]
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
@@ -489,6 +495,8 @@ export interface FilterWhereQueryBuilder<
   ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
+  withTransaction(transaction: PoolClient): this;
+  forUpdate(): this;
   count(): Promise<number>;
   average(field: Extract<keyof TData, string>): Promise<number | null>;
   aggregateGrouped(
@@ -524,6 +532,7 @@ export interface ModelConstructor<
 
   get(id: string, options?: GetOptions): Promise<TInstance>;
   getAll(...ids: string[]): Promise<TInstance[]>;
+  getAll(options: ReadOptions, ...ids: string[]): Promise<TInstance[]>;
   filterWhere(
     criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
   ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;

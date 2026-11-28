@@ -333,6 +333,48 @@ test('instance, static and filtered deletes roll back with the supplied transact
   assert.strictEqual(await countRows('labels'), 3);
 });
 
+test('model reads and projections see uncommitted writes on the supplied transaction', async () => {
+  const id = await insertLabel('before', []);
+  const model = fixture.models.labels;
+  const table = fixture.getTableName('labels');
+  await fixture.dal.transaction(async transaction => {
+    await transaction.query(`UPDATE ${table} SET label = $1 WHERE id = $2`, ['after', id]);
+    assert.equal((await model.get(id)).label, 'before');
+    assert.equal((await model.get(id, { transaction, forUpdate: true })).label, 'after');
+    assert.equal((await model.getAll({ transaction }, id))[0].label, 'after');
+    const query = model.filterWhere({ label: 'after' }).withTransaction(transaction);
+    assert.equal(await query.count(), 1);
+    assert.equal((await query)[0].id, id);
+    assert.deepEqual(await query.select('label').first(), { label: 'after' });
+  });
+});
+
+test('a projected FOR UPDATE read holds its lock until commit', async () => {
+  const id = await insertLabel('locked', []);
+  const model = fixture.models.labels;
+  const table = fixture.getTableName('labels');
+  const update = `UPDATE ${table} SET label = $1 WHERE id = $2`;
+  await assert.rejects(model.filterWhere({ id }).forUpdate().run(), /requires a transaction/);
+  await fixture.dal.transaction(async transaction => {
+    const row = await model
+      .filterWhere({ id })
+      .withTransaction(transaction)
+      .forUpdate()
+      .select('label')
+      .first();
+    assert.deepEqual(row, { label: 'locked' });
+    await assert.rejects(
+      fixture.dal.transaction(async competitor => {
+        await competitor.query("SET LOCAL lock_timeout = '100ms'");
+        await competitor.query(update, ['blocked', id]);
+      }),
+      { code: '55P03' }
+    );
+  });
+  await fixture.dal.query(update, ['released', id]);
+  assert.equal((await model.get(id)).label, 'released');
+});
+
 test('hard deletes on revisioned models are refused without purge', async () => {
   const doc = (await createTestDocumentWithRevisions(Revisions, testUser, 3)) as RevisionDoc;
   const docId = doc.id;
