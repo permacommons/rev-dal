@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { after, before, beforeEach } from 'node:test';
 
-import type { JsonObject } from '../src/lib/model-types.js';
+import type { DeleteOptions, JsonObject } from '../src/lib/model-types.js';
 import types from '../src/lib/type.js';
 import type { PostgresFixture } from './helpers/postgres-fixture.js';
 import { createPostgresFixture } from './helpers/postgres-fixture.js';
@@ -21,7 +21,12 @@ import {
  * - deletes require a WHERE clause, and hard deletes on revisioned models require `purge`
  */
 
-type Row = JsonObject & { id: string; label: string; tags: string[] };
+type Row = JsonObject & {
+  id: string;
+  label: string;
+  tags: string[];
+  delete(options?: DeleteOptions): Promise<boolean>;
+};
 
 type QueryChain = PromiseLike<Row[]> & {
   run(): Promise<Row[]>;
@@ -33,14 +38,14 @@ type QueryChain = PromiseLike<Row[]> & {
   whereIn(field: string, values: unknown, options?: { cast?: string }): QueryChain;
   or(literal: JsonObject): QueryChain;
   chronologicalFeed(options: JsonObject): Promise<unknown>;
-  delete(options?: JsonObject): Promise<number>;
-  deleteById(id: string, options?: JsonObject): Promise<number>;
+  delete(options?: DeleteOptions): Promise<number>;
+  deleteById(id: string, options?: DeleteOptions): Promise<number>;
 };
 
 type LabelModel = {
   filterWhere(literal: JsonObject): QueryChain;
   ops: { containsAny(value: string[]): unknown; neq(value: unknown): unknown };
-  delete(id: string, options?: JsonObject): Promise<boolean>;
+  delete(id: string, options?: DeleteOptions): Promise<boolean>;
 };
 
 type RevisionDoc = Awaited<ReturnType<typeof createTestDocumentWithRevisions>> & {
@@ -298,6 +303,34 @@ test('Model.delete still hard-deletes by id on non-revisioned models', async () 
   const id = await insertLabel('a', []);
   assert.strictEqual(await Labels.delete(id), true);
   assert.strictEqual(await countRows('labels'), 0);
+});
+
+test('instance, static and filtered deletes roll back with the supplied transaction', async () => {
+  const instanceId = await insertLabel('instance', []);
+  const staticId = await insertLabel('static', []);
+  await insertLabel('filtered', []);
+  const [instance] = await Labels.filterWhere({ id: instanceId }).run();
+  const rollback = new Error('rollback deletes');
+
+  await assert.rejects(
+    fixture.dal.transaction(async transaction => {
+      assert.strictEqual(await instance.delete({ transaction }), true);
+      assert.strictEqual(await Labels.delete(staticId, { transaction }), true);
+      assert.strictEqual(
+        await Labels.filterWhere({ label: 'filtered' }).delete({ transaction }),
+        1
+      );
+      const { rows } = await fixture.dal.query(
+        `SELECT id FROM ${fixture.getTableName('labels')}`,
+        [],
+        transaction
+      );
+      assert.deepStrictEqual(rows, []);
+      throw rollback;
+    }),
+    rollback
+  );
+  assert.strictEqual(await countRows('labels'), 3);
 });
 
 test('hard deletes on revisioned models are refused without purge', async () => {

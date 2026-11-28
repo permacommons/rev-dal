@@ -1580,6 +1580,9 @@ class QueryBuilder<
       if (this._groupBy.length === 0) {
         throw new Error('aggregateGrouped requires groupBy() to be called first');
       }
+      if (this._groupBy.length > 1) {
+        throw new Error('aggregateGrouped requires exactly one grouping column');
+      }
 
       let aggregateColumn = '*';
       if (options.aggregateField) {
@@ -1634,7 +1637,7 @@ class QueryBuilder<
   async delete(options: DeleteOptions = {}): Promise<number> {
     const { sql, params } = this._buildDeleteQuery(options);
     try {
-      const result = await this.dal.query(sql, params);
+      const result = await this.dal.query(sql, params, options.transaction);
       return typeof result.rowCount === 'number' ? result.rowCount : 0;
     } catch (error) {
       throw convertPostgreSQLError(error);
@@ -1662,7 +1665,7 @@ class QueryBuilder<
       : `DELETE FROM ${this.tableName} WHERE id = $1`;
 
     try {
-      const result = await this.dal.query(query, [id]);
+      const result = await this.dal.query(query, [id], options.transaction);
       return typeof result.rowCount === 'number' ? result.rowCount : 0;
     } catch (error) {
       throw convertPostgreSQLError(error);

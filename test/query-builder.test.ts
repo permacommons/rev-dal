@@ -1105,6 +1105,17 @@ test('QueryBuilder.aggregateGrouped requires groupBy first', async () => {
   });
 });
 
+test('QueryBuilder.aggregateGrouped rejects multiple grouping columns before querying', async () => {
+  const { qb } = createQueryBuilderHarness<DefaultRecord, JsonObject, DefaultInstance, string>({
+    dalOverrides: {
+      query: async () => assert.fail('A multi-column grouped aggregate should never execute SQL'),
+    },
+  });
+  qb.groupBy(['name', 'id']);
+
+  await assert.rejects(() => qb.aggregateGrouped('COUNT'), /exactly one grouping column/);
+});
+
 test('QueryBuilder.aggregateGrouped executes grouped COUNT query', async () => {
   type Data = { id: string; category: string };
   const calls: Array<{ sql?: string; params?: unknown[] }> = [];

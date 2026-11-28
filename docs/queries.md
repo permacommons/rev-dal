@@ -117,6 +117,7 @@ result columns.
 See [Revisions](revisions.md) for soft deletion and transaction behavior.
 
 - `delete()` requires at least one predicate; an unfiltered builder throws instead of emptying the table. `deleteById(id)` on a `filterWhere` builder also respects the builder's predicates.
+- Pass `{ transaction }` to a model, instance, or filtered delete to run it on that transaction's client.
 - On models with revision tracking, the normal delete is the soft `deleteAllRevisions(user)`. Hard deletes (`filterWhere(...).delete()`, `deleteById()`, `Model.delete(id)`, `instance.delete()`) throw unless you pass `{ purge: true }`. A purge permanently removes the matched documents **and** their archived revisions:
 
 ```ts
@@ -126,7 +127,7 @@ await Thing.delete(thingId, { purge: true });      // permanent, removes all rev
 
 ### Grouped Aggregations
 
-Use `groupBy()` and `aggregateGrouped()` for batched aggregations:
+Use `groupBy()` and `aggregateGrouped()` for batched aggregations. Pass exactly one grouping column to `aggregateGrouped()`, which returns a map keyed by that column.
 
 ```ts
 // Batch fetch review counts for multiple things in a single query
