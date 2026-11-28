@@ -1,7 +1,7 @@
 import type { Pool, PoolClient, QueryResult } from 'pg';
 import type { ModelSchemaField } from './model.js';
 import type { InferConstructor, ModelManifest } from './model-manifest.js';
-import type { CorrelatedQueryOptions, JoinApplyBuilder, JoinOptions } from './query-builder.js';
+import type { JoinApplyBuilder, JoinOptions, ModelCorrelationOptions } from './query-builder.js';
 
 export type JsonValue = unknown;
 
@@ -132,7 +132,9 @@ export interface ReadOptions extends TransactionOptions {
   forUpdate?: boolean;
 }
 
-export interface GetOptions extends JsonObject, ReadOptions {
+export interface GetOptions extends JsonObject {
+  transaction?: PoolClient | null | boolean | JsonObject;
+  forUpdate?: boolean | JsonObject;
   includeSensitive?: string[];
 }
 
@@ -441,23 +443,131 @@ export interface ModelQueryBuilder<
   [key: string]: unknown;
 }
 
+type NonEmptyProjectionFields<Field> = readonly [Field, ...Field[]] | readonly [...Field[], Field];
+
 export type RelationProjection<Models extends Record<string, JsonObject>> = {
   [Name in keyof Models]?: {
-    fields: readonly [
-      Extract<keyof Models[Name], string>,
-      ...Extract<keyof Models[Name], string>[],
-    ];
+    fields: NonEmptyProjectionFields<Extract<keyof Models[Name], string>>;
     includeSensitive?: readonly Extract<keyof Models[Name], string>[];
   };
 };
 
-export type ProjectedRelations<Models, Selection> = {
-  readonly [Name in keyof Selection & keyof Models]: Selection[Name] extends {
-    fields: readonly (infer Field)[];
-  }
-    ? Readonly<Pick<Models[Name], Field & keyof Models[Name]>> | null
+type IsUnion<Value, Whole = Value> = Value extends Whole
+  ? [Whole] extends [Value]
+    ? false
+    : true
+  : never;
+
+type MandatoryProjectionKeys<Fields> = Fields extends readonly [infer Head, ...infer Tail]
+  ? (IsUnion<Head> extends false ? Head : never) | MandatoryProjectionKeys<Tail>
+  : Fields extends readonly [...infer Prefix, infer Last]
+    ? MandatoryProjectionKeys<Prefix> | (IsUnion<Last> extends false ? Last : never)
     : never;
+
+type ConservativeProjection<
+  Model,
+  Fields,
+  Selected extends keyof Model,
+> = Fields extends readonly (infer Field)[]
+  ? Pick<Model, Selected | (MandatoryProjectionKeys<Fields> & keyof Model)> &
+      Partial<Pick<Model, Exclude<Field & keyof Model, Selected | MandatoryProjectionKeys<Fields>>>>
+  : never;
+
+type LastUnionMember<Value> = (
+  Value extends unknown
+    ? (accept: () => Value) => void
+    : never
+) extends (accept: infer Overloads) => void
+  ? Overloads extends () => infer Last
+    ? Last
+    : never
+  : never;
+
+type FourAlternatives = [unknown, unknown, unknown, unknown];
+type ExactProjectionBudget = [
+  ...FourAlternatives,
+  ...FourAlternatives,
+  ...FourAlternatives,
+  ...FourAlternatives,
+];
+
+// Add the existing combination count once per alternative, stopping at the budget.
+type CountProjectionChoices<
+  Remaining,
+  Combinations extends unknown[],
+  Total extends unknown[] = [],
+> = Total extends [...ExactProjectionBudget, unknown, ...unknown[]]
+  ? never
+  : [Remaining] extends [never]
+    ? Total
+    : CountProjectionChoices<
+        Exclude<Remaining, LastUnionMember<Remaining>>,
+        Combinations,
+        [...Total, ...Combinations]
+      >;
+
+type ProjectedChoice<
+  Model,
+  Head,
+  Tail,
+  Selected extends keyof Model,
+  Combinations extends unknown[],
+> = Head extends keyof Model ? ProjectedFields<Model, Tail, Selected | Head, Combinations> : never;
+
+type ProjectedUnion<
+  Model,
+  Fields,
+  Head,
+  Tail,
+  Selected extends keyof Model,
+  NextCount extends unknown[],
+> = [NextCount] extends [never]
+  ? ConservativeProjection<Model, Fields, Selected>
+  : ProjectedChoice<Model, Head, Tail, Selected, NextCount>;
+
+type ProjectedFields<
+  Model,
+  Fields,
+  Selected extends keyof Model = never,
+  Combinations extends unknown[] = [unknown],
+> = Fields extends readonly []
+  ? Pick<Model, Selected>
+  : Fields extends readonly [infer Head, ...infer Tail]
+    ? IsUnion<Head> extends true
+      ? ProjectedUnion<
+          Model,
+          Fields,
+          Head,
+          Tail,
+          Selected,
+          CountProjectionChoices<Head, Combinations>
+        >
+      : ProjectedChoice<Model, Head, Tail, Selected, Combinations>
+    : ConservativeProjection<Model, Fields, Selected>;
+
+type ProjectedRelation<Model, Selection> = Selection extends {
+  fields: infer Fields;
+}
+  ? Readonly<ProjectedFields<Model, Fields>> | null
+  : never;
+
+type ProjectedRelationBranch<Models, Selection> = {
+  readonly [Name in keyof Selection & keyof Models as undefined extends Selection[Name]
+    ? never
+    : Name]: ProjectedRelation<Models[Name], Selection[Name]>;
+} & {
+  readonly [Name in keyof Selection & keyof Models as [NonNullable<Selection[Name]>] extends [never]
+    ? never
+    : undefined extends Selection[Name]
+      ? Name
+      : never]?: ProjectedRelation<Models[Name], Selection[Name]>;
 };
+
+export type ProjectedRelations<Models, Selection> = Selection extends unknown
+  ? ProjectedRelationBranch<Models, Selection>
+  : never;
+
+type KeysOfUnion<Value> = Value extends unknown ? keyof Value : never;
 
 declare const persistedModelData: unique symbol;
 
@@ -466,6 +576,11 @@ export type PersistedModelData<Model> = Model extends {
 }
   ? Data
   : never;
+
+export type SelectableModelData<Model> = SelectableData<
+  PersistedModelData<Model>,
+  Model extends { prototype: infer Instance } ? Instance : unknown
+>;
 
 /**
  * Query builder with typed predicates, revision guards, and helpers.
@@ -482,19 +597,18 @@ export interface FilterWhereQueryBuilder<
     criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
   ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   select<
-    const Fields extends readonly [
-      Extract<keyof SelectableData<TData, TInstance>, string>,
-      ...Extract<keyof SelectableData<TData, TInstance>, string>[],
-    ],
-  >(...fields: Fields): ProjectedQuery<Pick<SelectableData<TData, TInstance>, Fields[number]>>;
+    const Fields extends NonEmptyProjectionFields<
+      Extract<keyof SelectableData<TData, TInstance>, string>
+    >,
+  >(...fields: Fields): ProjectedQuery<ProjectedFields<SelectableData<TData, TInstance>, Fields>>;
   selectRelated<
     const Fields extends readonly Extract<keyof SelectableData<TData, TInstance>, string>[],
     const Relations extends RelationProjection<TRelationData>,
   >(options: {
     fields: Fields;
-    relations: Relations & Record<Exclude<keyof Relations, keyof TRelationData>, never>;
+    relations: Relations & Record<Exclude<KeysOfUnion<Relations>, keyof TRelationData>, never>;
   }): ProjectedQuery<
-    Pick<SelectableData<TData, TInstance>, Fields[number]> &
+    ProjectedFields<SelectableData<TData, TInstance>, Fields> &
       ProjectedRelations<TRelationData, Relations>
   >;
   or(
@@ -578,7 +692,7 @@ export interface FilterWhereQueryBuilder<
   ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   whereExists<Target extends { tableName: string }>(
     model: Target,
-    options: CorrelatedQueryOptions<PersistedModelData<Target>, TData>
+    options: ModelCorrelationOptions<Target, SelectableData<TData, TInstance>>
   ): this;
   whereIn(
     field: Extract<keyof TData, string>,
@@ -601,10 +715,12 @@ export interface FilterWhereQueryBuilder<
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options?: { aggregateField?: string }
   ): Promise<Map<string, number>>;
-  update<R extends Extract<keyof TData, string> = never>(
+  update<const Fields extends readonly Extract<keyof TData, string>[] = readonly []>(
     data: Partial<TData>,
-    options?: FilteredUpdateOptions<R, Extract<keyof TData, string>>
-  ): Promise<FilteredUpdateResult<Pick<TData, R>>>;
+    options?: Omit<FilteredUpdateOptions<Extract<keyof TData, string>>, 'returning'> & {
+      returning?: Fields;
+    }
+  ): Promise<FilteredUpdateResult<ProjectedFields<TData, Fields>>>;
   delete(options?: DeleteOptions): Promise<number>;
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
   chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
@@ -638,7 +754,7 @@ export interface ModelConstructor<
 
   createFromRow(row: JsonObject): TInstance;
 
-  get(id: string, options?: GetOptions): Promise<TInstance>;
+  get(id: string, options?: GetOptions, readOptions?: ReadOptions): Promise<TInstance>;
   getAll(...ids: string[]): Promise<TInstance[]>;
   getAll(options: ReadOptions, ...ids: string[]): Promise<TInstance[]>;
   filterWhere(

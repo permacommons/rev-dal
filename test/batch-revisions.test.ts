@@ -122,7 +122,7 @@ test('batch revision limits follow age filters and correlated exclusions for eac
               ],
             })
             .asc('_revDate')
-            .limit(5);
+            .limit(5, { strategy: 'lateral' });
         },
       },
     });

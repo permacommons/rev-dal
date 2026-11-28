@@ -290,6 +290,11 @@ export function initializeModel<
 
   // Debugging: ensure revision handlers are attached when expected
   const runtimeModel = model as RuntimeModel<TData, TVirtual, TInstance>;
+  if (isNew) {
+    for (const [camel, snake] of Object.entries(camelToSnake)) {
+      runtimeModel._registerFieldMapping?.(camel, snake);
+    }
+  }
   const relationDefs = normalizeRelationDefinitions(relations);
 
   if (relationDefs.length > 0 && typeof runtimeModel.defineRelation === 'function') {
@@ -306,10 +311,6 @@ export function initializeModel<
 
   if (!isNew) {
     return { model: runtimeModel, isNew, tableName };
-  }
-
-  for (const [camel, snake] of Object.entries(camelToSnake)) {
-    runtimeModel._registerFieldMapping?.(camel, snake);
   }
 
   const revisionConfig = normalizeRevisionConfig(withRevision);

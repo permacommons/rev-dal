@@ -18,8 +18,6 @@ import type {
   CompositeFeedOptions,
   DateKeys,
   DeleteOptions,
-  FilteredUpdateOptions,
-  FilteredUpdateResult,
   FilterWhereJoinSpec,
   FilterWhereLiteral,
   FilterWhereOperators,
@@ -28,15 +26,11 @@ import type {
   ModelConstructor,
   ModelInstance,
   NumericKeys,
-  PersistedModelData,
-  ProjectedQuery,
-  ProjectedRelations,
-  RelationProjection,
   RevisionDataRecord,
   SelectableData,
 } from './model-types.js';
 import QueryBuilder, {
-  type CorrelatedQueryOptions,
+  type ModelCorrelationOptions,
   normalizeSortDirection,
 } from './query-builder.js';
 
@@ -219,40 +213,18 @@ class FilterWhereBuilder<
     return this;
   }
 
-  select<
-    const Fields extends readonly [
-      Extract<keyof SelectableData<TData, TInstance>, string>,
-      ...Extract<keyof SelectableData<TData, TInstance>, string>[],
-    ],
-  >(...fields: Fields): ProjectedQuery<Pick<SelectableData<TData, TInstance>, Fields[number]>> {
+  select: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['select'] = (
+    ...fields
+  ) => {
     this._ensureRevisionFilters();
-    return this._builder._project(fields) as ProjectedQuery<
-      Pick<SelectableData<TData, TInstance>, Fields[number]>
-    >;
-  }
+    return this._builder._project(fields) as never;
+  };
 
-  selectRelated<
-    const Fields extends readonly Extract<keyof SelectableData<TData, TInstance>, string>[],
-    const Relations extends RelationProjection<Record<TRelations, JsonObject>>,
-  >(options: {
-    fields: Fields;
-    relations: Relations & Record<Exclude<keyof Relations, TRelations>, never>;
-  }): ProjectedQuery<
-    Pick<SelectableData<TData, TInstance>, Fields[number]> &
-      ProjectedRelations<Record<TRelations, JsonObject>, Relations>
-  > {
-    this._ensureRevisionFilters();
-    return this._builder._projectRelations(
-      options.fields,
-      options.relations as Record<
-        string,
-        { fields: readonly string[]; includeSensitive?: readonly string[] }
-      >
-    ) as ProjectedQuery<
-      Pick<SelectableData<TData, TInstance>, Fields[number]> &
-        ProjectedRelations<Record<TRelations, JsonObject>, Relations>
-    >;
-  }
+  selectRelated: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['selectRelated'] =
+    options => {
+      this._ensureRevisionFilters();
+      return this._builder._projectRelations(options.fields, options.relations) as never;
+    };
 
   /**
    * Get all revisions of a document (current + archived) ordered by revision date.
@@ -441,7 +413,7 @@ class FilterWhereBuilder<
 
   whereExists<Target extends { tableName: string }>(
     model: Target,
-    options: CorrelatedQueryOptions<PersistedModelData<Target>, TData>
+    options: ModelCorrelationOptions<Target, SelectableData<TData, TInstance>>
   ): this {
     this._builder.whereExists(model, options);
     return this;
@@ -550,14 +522,10 @@ class FilterWhereBuilder<
     return this.increment(field, { ...options, by: -Math.abs(amount) });
   }
 
-  async update<R extends Extract<keyof TData, string> = never>(
-    data: Partial<TData>,
-    options?: FilteredUpdateOptions<R, Extract<keyof TData, string>>
-  ): Promise<FilteredUpdateResult<Pick<TData, R>>> {
-    return this._builder.updateMatching(data, options) as Promise<
-      FilteredUpdateResult<Pick<TData, R>>
-    >;
-  }
+  update: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['update'] = (
+    data,
+    options
+  ) => this._builder.updateMatching(data, options) as never;
 
   /**
    * Delete rows matching the current predicates. Models with revision tracking

@@ -46,3 +46,18 @@ export async function runInTransaction<T>(
 
   return dal.transaction(client => callback(client));
 }
+
+/** SAVEPOINT is accepted only inside an explicit transaction block. */
+export async function assertActiveTransaction(client: QueryExecutor | undefined): Promise<void> {
+  if (!client) throw new TypeError('forUpdate() requires an active transaction.');
+  try {
+    await client.query('SAVEPOINT __rev_dal_lock_check; RELEASE SAVEPOINT __rev_dal_lock_check');
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === '25P01') {
+      throw new TypeError(
+        'forUpdate() requires an active transaction. Use dal.transaction() or BEGIN.'
+      );
+    }
+    throw error;
+  }
+}

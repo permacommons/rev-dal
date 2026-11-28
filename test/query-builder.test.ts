@@ -66,8 +66,7 @@ test('QueryBuilder supports orderBy method', () => {
   const result = qb.orderBy('created_on', 'DESC');
 
   assert.strictEqual(result, qb);
-  assert.ok(qb._orderBy.length > 0);
-  assert.strictEqual(qb._orderBy[0], 'created_on DESC');
+  assert.match(qb._buildSelectQuery().sql, /ORDER BY test_table\.created_on DESC/);
 });
 
 test('FilterWhereBuilder resolves manifest keys before delegating', () => {
@@ -88,7 +87,7 @@ test('FilterWhereBuilder resolves manifest keys before delegating', () => {
 
   builder.orderBy('createdOn', 'DESC').whereIn('id', ['a', 'b']);
 
-  assert.deepStrictEqual(qb._orderBy, ['created_on DESC']);
+  assert.match(qb._buildSelectQuery().sql, /ORDER BY test_table\.created_on DESC/);
   const predicate = qb._where[0] as { column: string } | undefined;
   assert.ok(predicate);
   assert.strictEqual(predicate?.column, 'id');
@@ -337,7 +336,7 @@ test('chronologicalFeed applies revision guards, cursor predicate, and trims to 
   });
 
   assert.ok(runCalled);
-  assert.deepStrictEqual(qb._orderBy, ['created_on DESC']);
+  assert.match(qb._buildSelectQuery().sql, /ORDER BY test_table\.created_on DESC/);
   assert.strictEqual(qb._limit, 3);
   assert.strictEqual(result.hasMore, true);
   assert.deepStrictEqual(
@@ -352,6 +351,35 @@ test('chronologicalFeed applies revision guards, cursor predicate, and trims to 
   assert.strictEqual(qb._where[1]?.operator, '=');
   assert.strictEqual(qb._where[2]?.column, 'created_on');
   assert.strictEqual(qb._where[2]?.operator, '<');
+});
+
+test('composite cursor uses the same unquoted mixed-case table reference as FROM', async () => {
+  const { qb, dal } = createQueryBuilderHarness({
+    tableName: 'ChangeLog',
+    schema: {
+      id: typesLib.string(),
+      createdOn: typesLib.date(),
+    } as unknown as ModelSchema<JsonObject, JsonObject>,
+    camelToSnake: { createdOn: 'created_on' },
+  });
+  let sql = '';
+  dal.query = (async (query: string) => {
+    sql = query;
+    return { ...createQueryResult([]), fields: [{ dataTypeID: 25 }] };
+  }) as typeof dal.query;
+  await (
+    qb as unknown as { _runCompositeFeed: (...args: unknown[]) => Promise<unknown> }
+  )._runCompositeFeed('createdOn', 'id', 'ASC', 5);
+  assert.match(sql, /FROM ChangeLog/);
+  assert.match(sql, /ChangeLog\.created_on/);
+  assert.doesNotMatch(sql, /"ChangeLog"/);
+});
+
+test('whereExists correlation aliases avoid case-folded collisions with the root table', () => {
+  const { qb } = createQueryBuilderHarness({ tableName: '_CORRELATED_0' });
+  qb.whereExists({ tableName: '_CORRELATED_0' }, { correlate: [['id', '=', 'id']] });
+  const { sql } = qb._buildSelectQuery();
+  assert.match(sql, /FROM _CORRELATED_0 "_correlated_0_"/);
 });
 
 test('chronologicalFeed short-circuits when limit is zero', async () => {

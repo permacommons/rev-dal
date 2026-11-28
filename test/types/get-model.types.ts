@@ -58,6 +58,8 @@ const userInstanceMethods = defineInstanceMethods(userSchemaManifest, {
     return this.dispayName;
   },
 });
+// @ts-expect-error Instance method definitions must be callable values.
+defineInstanceMethods(userSchemaManifest, { label: 'text' });
 
 const userManifest = {
   ...userSchemaManifest,
@@ -80,6 +82,13 @@ const factoryDal = createDataAccessLayer();
 // --- Manifest overload ------------------------------------------------------
 
 const User = concreteDal.getModel(userManifest);
+// Relation keys remain valid even when their names overlap read options.
+User.get('id', { transaction: true });
+User.get('id', { forUpdate: true });
+User.get('id', { transaction: {} });
+User.get('id', { forUpdate: {} });
+User.get('id', { readOptions: true });
+User.get('id', { transaction: true }, { forUpdate: true });
 type _concreteUser = Expect<Equal<typeof User, InferConstructor<typeof userManifest>>>;
 const FactoryUser = factoryDal.getModel(userManifest);
 type _factoryUser = Expect<Equal<typeof FactoryUser, typeof User>>;

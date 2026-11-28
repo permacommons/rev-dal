@@ -1,3 +1,4 @@
+import { getModelHandleTableName } from './model-handle.js';
 import type { ModelManifest } from './model-manifest.js';
 import type {
   DataAccessLayer,
@@ -24,6 +25,37 @@ const registryKeysByModel = new WeakMap<object, string>();
  */
 export function getRegisteredModelKey(value: unknown): string | undefined {
   return typeof value === 'function' ? registryKeysByModel.get(value) : undefined;
+}
+
+/**
+ * Turn a `getModel()` argument into a registry lookup key. Handles are
+ * checked first so their proxies' resolver-backed traps are never triggered.
+ */
+export function resolveModelLookupName(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  const handleTableName = getModelHandleTableName(value);
+  if (handleTableName !== undefined) {
+    return handleTableName;
+  }
+
+  const registryKey = getRegisteredModelKey(value);
+  if (registryKey !== undefined) {
+    return registryKey;
+  }
+
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const { tableName } = value as { tableName?: unknown };
+    if (typeof tableName === 'string' && tableName.length > 0) {
+      return tableName;
+    }
+  }
+
+  throw new TypeError(
+    'getModel() expects a model name, a defineModel()/referenceModel() handle, a registered model constructor, or a model manifest with a non-empty tableName.'
+  );
 }
 
 /**

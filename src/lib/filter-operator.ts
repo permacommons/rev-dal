@@ -1,5 +1,6 @@
 import type { FilterWhereOperators, JsonObject } from './model-types.js';
 import type QueryBuilder from './query-builder.js';
+import { renderParameterCast } from './sql-identifiers.js';
 
 export const FILTER_OPERATOR_TOKEN = Symbol('lib.reviews.filterWhere.operator');
 type Predicate = QueryBuilder['_where'][number];
@@ -195,7 +196,7 @@ function membership<K extends PropertyKey, TValue>(
   const normalized = normalizeNonEmptyArrayValue(values);
   return makeOperator<K, TValue[]>(normalized, context =>
     applyPredicate(context, operator, normalized, {
-      valueTransform: (placeholder: string) => `(${placeholder}${cast ? `::${cast}` : ''})`,
+      valueTransform: (placeholder: string) => `(${renderParameterCast(placeholder, cast)})`,
     })
   );
 }

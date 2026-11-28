@@ -256,6 +256,25 @@ const userStaticMethods = defineStaticMethods(userManifest, {
 export default defineModel(userManifest, { staticMethods: userStaticMethods });
 ```
 
+### Column reference conventions
+
+Query operations interpret mapped column names using PostgreSQL identifier
+rules: unquoted `LegacyCode` refers to `legacycode`, while `"LegacyCode"`
+refers to the exact mixed-case identifier. Ordinary reads, projections, batch
+filters, correlated predicates, counters, filtered updates, and instance saves
+use this convention. When a batch filter names a declared field that has no
+mapping, the field name itself is the SQL column name. On UTF-8 databases, folding changes
+ASCII `A`–`Z` only:
+unquoted `ÄCode` refers to `Äcode`. Projection results use the requested model
+property names. Inline joined models decode to their configured storage keys so
+public accessors retain mapped values, independent of SQL result-name folding.
+
+For compatibility, `upsert()` and `insertIfAbsent()` treat mapped names as exact
+database identifiers and quote them as literal names. A mapping of `LegacyCode`
+therefore targets `"LegacyCode"` in those APIs. Use lowercase snake_case mappings
+for models shared across all query and conflict-write operations. Defining a
+mapping never renames or migrates a database column.
+
 ### Atomic upsert
 
 Non-revisioned models expose `upsert(data, options)` to insert or update a row
