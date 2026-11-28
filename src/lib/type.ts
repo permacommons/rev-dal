@@ -436,6 +436,8 @@ export class VirtualType<TValue = unknown, TRequired extends boolean = false> ex
   TValue,
   TRequired
 > {
+  declare isVirtual: true;
+
   constructor(options: Record<string, unknown> = {}) {
     super(options);
     this.isVirtual = true;

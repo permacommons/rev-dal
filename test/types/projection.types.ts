@@ -1,5 +1,5 @@
 import { referenceModel } from '../../src/lib/model-handle.js';
-import type { ModelManifest } from '../../src/lib/model-manifest.js';
+import type { InferData, InferVirtual, ModelManifest } from '../../src/lib/model-manifest.js';
 import types from '../../src/lib/type.js';
 import type { Equal, Expect } from './type-helpers.js';
 
@@ -10,10 +10,14 @@ const manifest = {
     id: types.string().required(),
     body: types.string(),
     bodyEditCounts: types.object(),
-    computed: { isVirtual: true, validate: () => 0 },
+    computed: types.virtual().returns<number>().required(),
   },
 } as const satisfies ModelManifest;
 const Page = referenceModel(manifest);
+type _persisted = Expect<
+  Equal<keyof InferData<typeof manifest.schema>, 'id' | 'body' | 'bodyEditCounts'>
+>;
+type _virtual = Expect<Equal<InferVirtual<typeof manifest.schema>, { computed: number }>>;
 const query = Page.filterWhere({}).select('id', '_revID');
 type Row = Awaited<typeof query>[number];
 type _keys = Expect<Equal<keyof Row, 'id' | '_revID'>>;
@@ -29,6 +33,8 @@ row.id = 'changed';
 Page.filterWhere({}).select('unknown');
 // @ts-expect-error Virtual fields are rejected
 Page.filterWhere({}).select('computed');
+// @ts-expect-error Virtual fields are rejected in predicates
+Page.filterWhere({ computed: 1 });
 // @ts-expect-error At least one field is required
 Page.filterWhere({}).select();
 // @ts-expect-error Projection is terminal

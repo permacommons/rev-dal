@@ -267,6 +267,13 @@ export function initializeManifestModels(dal: DataAccessLayer): void {
   }
 }
 
+type KnownProperties<T> = {
+  [K in keyof T as string extends K ? never : K]: T[K];
+};
+
+type MethodConstructor<T> = KnownProperties<T> &
+  (T extends new (...args: infer Args) => infer Instance ? new (...args: Args) => Instance : never);
+
 /**
  * Helper to define static methods with properly typed `this` context.
  *
@@ -289,7 +296,7 @@ export function initializeManifestModels(dal: DataAccessLayer): void {
  */
 export function defineStaticMethods<Manifest extends ModelManifest, Methods extends object>(
   _manifest: Manifest,
-  methods: Methods & ThisType<InferConstructor<Manifest> & Methods>
+  methods: Methods & ThisType<MethodConstructor<InferConstructor<Manifest>> & Methods>
 ): Methods {
   return methods;
 }
@@ -315,10 +322,10 @@ export function defineStaticMethods<Manifest extends ModelManifest, Methods exte
  *   }
  * });
  */
-export function defineInstanceMethods<
-  Manifest extends ModelManifest,
-  Methods extends Record<string, InstanceMethod>,
->(_manifest: Manifest, methods: Methods & ThisType<InferInstance<Manifest> & Methods>): Methods {
+export function defineInstanceMethods<Manifest extends ModelManifest, Methods extends object>(
+  _manifest: Manifest,
+  methods: Methods & ThisType<KnownProperties<InferInstance<Manifest>> & Methods>
+): Methods {
   return methods;
 }
 

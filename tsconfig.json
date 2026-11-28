@@ -10,6 +10,7 @@
     "skipLibCheck": true,
     "strict": false,
     "strictNullChecks": true,
+    "noImplicitThis": true,
     "noEmit": true
   },
   "include": ["src/**/*.ts"]

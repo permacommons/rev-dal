@@ -309,7 +309,11 @@ The following helpers derive model types from manifests:
   - `StaticMethodsFrom`/`InstanceMethodsFrom` map plain method signatures to manifest-aware `this` types so authors don't need
     to annotate every method with `this: ModelType` or `this: InstanceType`. The generics are ordered as manifest, method map,
     then relation fields (plus instance methods for static methods) to match the call graph.
-- Static/instance methods declared via `defineStaticMethods`/`defineInstanceMethods` receive correctly typed `this` via contextual `ThisType`
+- Enable TypeScript's `noImplicitThis` (also enabled by `strict`) and use
+  `defineStaticMethods(manifest, methods)` or `defineInstanceMethods(manifest, methods)`
+  to infer `this` from the concrete manifest. For inline methods on an object
+  declared with `satisfies ModelManifest`, use an explicit `this` parameter or
+  move the methods into these helpers.
 
 Example using `ManifestBundle` to keep manifests terse:
 
