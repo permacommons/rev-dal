@@ -112,11 +112,151 @@ or grouping columns are added implicitly. Use
 views continue to project hydrated models in JavaScript and do not reduce SQL
 result columns.
 
+SQL result aliases used for projections, filtered updates, inline hydration,
+batch metadata, and relation loaders are internal and short. Only allocated metadata is
+removed during decoding; persisted fields keep their PostgreSQL result names.
+When a relation falls back to selecting all columns without schema metadata,
+a metadata-only query discovers result names before allocating internal aliases.
+
+Requested model property names are restored when decoding projections and filtered-update return values, including
+names longer than PostgreSQL’s identifier limit.
+
+Typed revisioned targets can project revision fields such as `_revID` and
+`_revDate`, just as root projections can. `orderBy()` on a root model field
+uses the root column even when a joined model maps a field to the same column name.
+
+Projection column references follow the [column reference conventions](models.md#column-reference-conventions),
+including PostgreSQL folding for unquoted names. Result property names retain
+the requested model field spelling.
+
+### Selecting fields from to-one relations
+
+Use `selectRelated()` to select fields from the root model and its declared
+to-one relations. Declare a typed `target: () => RelatedModel` in the manifest
+to infer its persisted field names and types. Relations declared with only
+`targetTable` also support projection, with untyped selected field values.
+Register the target model on the DAL instance that runs the query. If
+cardinality is omitted or `undefined`, direct relations whose mapped source
+column differs from `id` default to to-one. A supplied `sourceColumn` takes
+precedence over `sourceKey`. If any possible source resolves to `id`, specify
+`cardinality: 'one'` to use the relation in a projection. An omitted or `undefined`
+`through` setting makes a relation direct. Through relations require explicit
+`cardinality: 'one'` for projection.
+
+Relations with custom target or junction conditions can be projected only when
+no alias is needed. Repeated tables and self-relations require aliases;
+selecting a custom-condition relation in those cases throws. Use a separate
+relation read when that combination is needed.
+
+```typescript
+const rows = await Notification.filterWhere({ recipientId })
+  .orderBy('id')
+  .limit(25)
+  .selectRelated({
+    fields: ['id', 'createdAt'],
+    relations: { actor: { fields: ['displayName'] } },
+  });
+```
+
+Conditional root field lists in both `select(...fields)` and `selectRelated()`
+preserve their alternatives in the result type, including union-valued selectors
+inside a field list. Unconditionally selected fields remain present. To keep
+type checking bounded, the type tracks up to 16 combinations of union-valued
+selectors in a field list. Remaining conditional fields become optional when
+expanding another selector would exceed that budget. Dynamic field arrays are
+also conservative about field presence. Fixed fields on either side of a
+variable-length spread stay required.
+Narrow the returned object before accessing a field selected by only one branch.
+
+Undefined relation selections are skipped. A selection that may be undefined
+produces an optional relation property; a definitely undefined selection adds
+no property to the result. When the entire `relations` object is conditional,
+narrow the result by checking which relation property is present.
+
+The root ordering and pagination apply to the projected result. Each requested
+relation is a plain object containing only its selected fields, or `null` if
+the left join has no match. Sensitive fields require `includeSensitive()` on
+the root or the `includeSensitive` list in the relevant relation selection.
+
+### Composite chronological cursors
+
+For feeds whose timestamps can tie or have microseconds, pass a persisted,
+unique tie-breaker such as `id`. Supported PostgreSQL tie-breaker types are
+`text`, `varchar`, `char`, `uuid`, `smallint`, `integer`, `bigint`, `numeric`,
+and `boolean`. Floating-point and other database types are rejected. The DAL
+checks the database type with a metadata query on each composite-feed page;
+model field declarations alone do not establish cursor precision. The database orders by the timestamp and
+tie-breaker in the same direction and excludes rows with null cursor fields.
+Pass the returned cursor object unchanged to the next page. Its timestamp
+and tie-breaker are lossless strings taken directly from PostgreSQL.
+
+```typescript
+const page = await Change.filterWhere({}).chronologicalFeed({
+  cursorField: 'createdAt',
+  tieBreaker: 'id',
+  direction: 'DESC',
+  limit: 25,
+  cursor: previousPage?.nextCursor,
+});
+```
+
+Omitting `tieBreaker` uses the original single-field cursor API.
+
+Composite feeds reject all inline joins, including those introduced by
+`whereRelated()`: declared cardinality does not prove database uniqueness,
+and duplicate root rows cannot be traversed with a root cursor. Use `whereExists()` to
+filter roots by matching children, and batch joins to load child collections.
+
+### Transaction-bound reads
+
+Locking reads require an active transaction at execution time, including when
+rerunning a compiled projection. A checked-out client alone is insufficient;
+use `dal.transaction()` or explicitly issue `BEGIN`. Before executing a locking
+read, the DAL verifies the transaction block with a temporary savepoint.
+
+Use `withTransaction(transaction)` on a query builder before executing or
+projecting the query. Model rows, projections, aggregates, and batch joins
+use that client and see writes already made in the same transaction.
+`Model.get(id, { transaction })` and `Model.getAll({ transaction }, ...ids)`
+also accept a client.
+If a relation is named `transaction` or `forUpdate`, pass read settings as the
+third argument to `get()`, for example `Model.get(id, { transaction: true },
+{ transaction })`.
+
+`increment()` and `decrement()` use the client bound with `withTransaction()`,
+so the counter change commits or rolls back with the transaction.
+
+To lock matching root rows until the transaction ends, chain `forUpdate()`
+or pass `forUpdate: true` to `get()` or `getAll()`. A locking read requires a
+client from an active transaction and works with projections.
+
+### Atomic filtered updates
+
+On non-revisioned models, chain `update(assignments, options)` after an explicit
+`filterWhere()` predicate. PostgreSQL checks the predicate and writes the literal
+values in one statement. The result contains `rowCount` and, if you specify
+`returning: ['field']`, plain rows with the selected fields. Returning lists use
+the same [selection typing](#selecting-fields-from-to-one-relations) as projections:
+conditional selectors require narrowing, and dynamic arrays make potentially
+omitted fields optional.
+
+```typescript
+const claim = await ResetToken.filterWhere({ id, usedAt: null })
+  .update({ usedAt: new Date() }, { returning: ['userId'], transaction });
+```
+
+Field mappings and schema validators apply. List sensitive assignments in
+`updateSensitive` and opt into sensitive return fields with `includeSensitive()`.
+You can supply a transaction through the update options or `withTransaction()`.
+Updates operate on the root model and require an unpaginated query.
+
 ### Deleting records
 
 See [Revisions](revisions.md) for soft deletion and transaction behavior.
 
 - `delete()` requires at least one predicate; an unfiltered builder throws instead of emptying the table. `deleteById(id)` on a `filterWhere` builder also respects the builder's predicates.
+- Pass `{ transaction }` with a checked-out client from `dal.transaction()` to run a model, instance, or filtered delete in that transaction.
+- A filtered delete also uses the client bound with `withTransaction()`. An explicit client in the delete options takes precedence.
 - On models with revision tracking, the normal delete is the soft `deleteAllRevisions(user)`. Hard deletes (`filterWhere(...).delete()`, `deleteById()`, `Model.delete(id)`, `instance.delete()`) throw unless you pass `{ purge: true }`. A purge permanently removes the matched documents **and** their archived revisions:
 
 ```ts
@@ -126,7 +266,7 @@ await Thing.delete(thingId, { purge: true });      // permanent, removes all rev
 
 ### Grouped Aggregations
 
-Use `groupBy()` and `aggregateGrouped()` for batched aggregations:
+Use `groupBy()` and `aggregateGrouped()` for batched aggregations. Pass exactly one grouping column to `aggregateGrouped()`, which returns a map keyed by that column.
 
 ```ts
 // Batch fetch review counts for multiple things in a single query
@@ -147,6 +287,62 @@ Supports `COUNT`, `AVG`, `SUM`, `MIN`, `MAX`. Returns `Map<string, number>` keye
 The DAL provides `Model.loadManyRelated()` for efficiently loading direct relations
 and many-to-many associations through junction tables. This is especially useful
 when hydrating lists of records with their related data (the "N+1 query" problem).
+
+### Filtering relation history
+
+In a `getJoin()` relation's `_apply` callback, use `filterWhere()` for
+persisted fields and `revisionData()` for revision metadata. The callback's
+`ops` provides the same comparison operators as a root query. Declare a typed
+relation target in the manifest to check field names and predicate values.
+Declare `hasRevisions: true` on revisioned relations. `includeStale()` includes
+archived rows and `includeDeleted()` includes deleted rows. Each option
+controls its own guard.
+
+```typescript
+const authors = await Author.filterWhere({}).getJoin({
+  edits: {
+    _apply: qb => qb.includeStale()
+      .revisionData({ _revDate: qb.ops.lte(cutoff) })
+      .whereExists(Revert, {
+        not: true,
+        filterWhere: { confirmed: true },
+        correlate: [
+          ['pageId', '=', 'pageId'],
+          ['revertedAt', '>', '_revDate'],
+          ['restoredBefore', '<', '_revDate'],
+        ],
+      })
+      .asc('_revDate')
+      .limit(5, { strategy: 'lateral' }),
+  },
+});
+```
+
+`whereExists()` also works on root `filterWhere()` queries. Each comparison
+lists the inner model's field, a comparison operator, and the outer model's
+field. Use `{ coalesce: ['_oldRevOf', 'id'] }` on either side when current and
+archived rows need a shared document key. Each operand must be a persisted field
+of its model. Revision metadata is available on models with revision tracking.
+The inner model's own revision
+guards apply unless you opt out through `includeStale` or `includeDeleted`.
+Handles resolve through the query's DAL. Correlated filters compare ordinary
+values, including arrays and JSON objects, for equality. Use `ops.in()` for
+membership. Inside an `_apply` callback's own `filterWhere()`, a bare array
+is an equality value for a field declared with `types.array()`. For scalar
+fields, a bare array remains membership shorthand. If no target model is
+registered, batch filters use the membership shorthand for bare arrays.
+
+Membership casts supplied to `whereIn()`, `ops.in()`, or `ops.notIn()` must be
+PostgreSQL type names, such as `uuid[]`, `app.status[]`, or
+`character varying(12)[]`. SQL expressions and comments outside quoted
+identifiers are rejected before execution.
+
+Filters and existence checks run before the related-row limit. By default,
+the DAL ranks related rows per parent in a single set-based query. Use
+`limit(count, { strategy: 'lateral' })` on an indexed relation to give PostgreSQL
+the option to stop scanning each parent's rows once it has enough matches.
+An index starting with the relation key and then the order column supports
+that plan.
 
 ### Basic Usage
 

@@ -54,7 +54,9 @@ before(async () => {
             title TEXT,
             is_published BOOLEAN,
             created_on TIMESTAMPTZ,
-            score INT
+            score INT,
+            metadata JSONB,
+            tag_list TEXT[]
           )
         `,
       },
@@ -110,11 +112,14 @@ before(async () => {
           isPublished: types.boolean(),
           createdOn: types.date(),
           score: types.number(),
+          metadata: types.object(),
+          tags: types.array(types.string()),
         },
         camelToSnake: {
           authorID: 'author_id',
           isPublished: 'is_published',
           createdOn: 'created_on',
+          tags: 'tag_list',
         },
         options: {
           relations: [
@@ -208,6 +213,18 @@ test('_apply honors every filter call, mapped field names, null and arrays', asy
   assert.deepStrictEqual(titles(none.posts), []);
 });
 
+test('_apply accepts JSON object equality filters', async () => {
+  const [post] = await Posts.filterWhere({ title: 'A1' }).run();
+  await fixture.dal.query(
+    `UPDATE ${fixture.getTableName('posts')} SET metadata = $1 WHERE id = $2`,
+    [{ published: true }, post._data.id]
+  );
+  const author = await loadAuthor('A', (qb: any) =>
+    qb.filterWhere({ metadata: { published: true } })
+  );
+  assert.deepEqual(titles(author.posts), ['A1']);
+});
+
 test('_apply ordering honors the direction', async () => {
   const newest = await loadAuthor('B', (qb: any) => qb.orderBy('createdOn', 'DESC'));
   assert.deepStrictEqual(titles(newest.posts), ['B3', 'B2', 'B1']);
@@ -220,9 +237,24 @@ test('_apply ordering honors the direction', async () => {
 });
 
 test('_apply limit() applies per parent row', async () => {
+  const calls: Array<{ sql: string; params?: unknown[] }> = [];
+  const originalQuery = fixture.dal.query;
+  fixture.dal.query = (sql, params, client) => {
+    calls.push({ sql, params });
+    return originalQuery.call(fixture.dal, sql, params, client);
+  };
   const authors = await Authors.filterWhere({})
     .getJoin({ posts: { _apply: (qb: any) => qb.orderBy('createdOn', 'DESC').limit(2) } })
-    .run();
+    .run()
+    .finally(() => {
+      fixture.dal.query = originalQuery;
+    });
+  assert.equal(calls.length, 2);
+  const { sql, params } = calls[1];
+  const plan = await fixture.dal.query(`EXPLAIN (ANALYZE, BUFFERS) ${sql}`, params);
+  const scan = plan.rows.find(row => String(row['QUERY PLAN']).includes('Seq Scan on posts'));
+  assert.match(String(scan?.['QUERY PLAN']), /loops=1/);
+  assert.match(sql, /ROW_NUMBER\(\) OVER \(PARTITION BY/);
 
   const byName = Object.fromEntries(
     authors.map(author => [author._data.name, titles(author.posts)])
@@ -289,7 +321,7 @@ test('_apply rejects what it cannot express instead of ignoring it', async () =>
   // run() reports these wrapped in a QueryError that keeps the message
   await assert.rejects(
     () => loadAuthor('A', (qb: any) => qb.filterWhere({ score: { gt: 1 } })),
-    /unsupported value/
+    /object value incompatible/
   );
   await assert.rejects(
     () => loadAuthor('A', (qb: any) => qb.orderBy('score', 'sideways')),
@@ -304,4 +336,86 @@ test('_apply rejects what it cannot express instead of ignoring it', async () =>
     () => loadAuthor('A', (qb: any) => qb.limit(-1)),
     /LIMIT must be a non-negative integer/
   );
+});
+
+test('batch literals and operators preserve folding of mixed-case mappings', async () => {
+  const fixture = await createPostgresFixture({
+    schemaPrefix: 'rev_dal_batch_folding',
+    tableDefs: [
+      { name: 'parents', create: table => `CREATE TABLE ${table} (id text PRIMARY KEY)` },
+      {
+        name: 'children',
+        create: table =>
+          `CREATE TABLE ${table} (id text PRIMARY KEY, parent_id text, LegacyCode text)`,
+      },
+    ],
+    modelDefs: [
+      {
+        name: 'children',
+        hasRevisions: false,
+        schema: { id: types.string(), parentId: types.string(), code: types.string() },
+        camelToSnake: { parentId: 'parent_id', code: 'LegacyCode' },
+      },
+      {
+        name: 'parents',
+        hasRevisions: false,
+        schema: { id: types.string() },
+        options: {
+          relations: [
+            {
+              name: 'children',
+              targetTable: 'children',
+              sourceColumn: 'id',
+              targetColumn: 'parent_id',
+              cardinality: 'many',
+            },
+          ],
+        },
+      },
+    ],
+  });
+  try {
+    await fixture.dal.query(`INSERT INTO ${fixture.models.parents.tableName} VALUES ('p')`);
+    await fixture.dal.query(
+      `INSERT INTO ${fixture.models.children.tableName} VALUES ('a', 'p', 'keep'), ('b', 'p', 'drop')`
+    );
+    for (const operator of [false, true]) {
+      const rows = await fixture.models.parents.filterWhere({}).getJoin({
+        children: {
+          _apply(qb) {
+            return qb.filterWhere({ code: operator ? qb.ops.neq('drop') : 'keep' });
+          },
+        },
+      });
+      assert.deepEqual(
+        rows[0].children.map(child => child.id),
+        ['a']
+      );
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+for (const method of ['filter', 'filterWhere'] as const) {
+  test(`batch callbacks can destructure and chain ${method}`, async () => {
+    const author = await loadAuthor('A', qb => {
+      const filter = qb[method];
+      return filter({ title: 'A1' }).limit(1);
+    });
+    assert.deepEqual(titles(author.posts), ['A1']);
+  });
+}
+
+test('_apply compares declared array fields for equality and scalar lists for membership', async () => {
+  const posts = fixture.getTableName('posts');
+  await fixture.dal.query(
+    `UPDATE ${posts} SET tag_list = CASE WHEN score = 2 THEN ARRAY['news', 'extra'] ELSE ARRAY['news'] END WHERE author_id = $1`,
+    [authorIds.A]
+  );
+
+  const author = await loadAuthor('A', (qb: any) =>
+    qb.filterWhere({ tags: ['news'], score: [1, 2] })
+  );
+  assert.deepEqual(titles(author.posts), ['A1']);
 });

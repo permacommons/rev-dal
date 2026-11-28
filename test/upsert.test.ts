@@ -65,6 +65,37 @@ test('concurrent upserts persist exactly one row', async () => {
   assert.equal(result.rows.length, 1);
 });
 
+test('concurrent insertIfAbsent calls preserve the winning row', async () => {
+  const Model = fixture.models.overrides;
+  const { conflictFields } = options;
+  const attempts = Array.from({ length: 12 }, (_, index) => ({
+    userKey: 'race',
+    status: String(index),
+  }));
+  const outcomes = await Promise.all(
+    attempts.map(data => Model.insertIfAbsent(data, { conflictFields }))
+  );
+  assert.equal(outcomes.filter(Boolean).length, 1);
+  const result = await fixture.dal.query(`SELECT status FROM ${fixture.getTableName('overrides')}`);
+  assert.deepEqual(result.rows, [{ status: attempts[outcomes.indexOf(true)].status }]);
+});
+
+test('insertIfAbsent uses its supplied transaction', async () => {
+  const Model = fixture.models.overrides;
+  const { conflictFields } = options;
+  const data = { userKey: 'rollback', status: 'pending' };
+
+  await assert.rejects(
+    fixture.dal.transaction(async transaction => {
+      assert.equal(await Model.insertIfAbsent(data, { conflictFields, transaction }), true);
+      assert.equal(await Model.insertIfAbsent(data, { conflictFields, transaction }), false);
+      throw new Error('rollback insert');
+    }),
+    /rollback insert/
+  );
+  assert.equal(await Model.insertIfAbsent(data, { conflictFields }), true);
+});
+
 test('honors sensitive update and return opt-ins', async () => {
   const Model = fixture.models.overrides;
   await Model.upsert({ userKey: 'a', status: 'yes', secret: 'old' }, options);
@@ -88,6 +119,23 @@ test('honors sensitive update and return opt-ins', async () => {
     }
   );
   assert.equal(updated.secret, 'new');
+});
+
+test('filtered updates require independent sensitive write and return opt-ins', async () => {
+  const Model = fixture.models.overrides;
+  const { conflictFields } = options;
+  await Model.insertIfAbsent({ userKey: 'a', status: 'yes', secret: 'old' }, { conflictFields });
+  const query = Model.filterWhere({ userKey: 'a' });
+  await assert.rejects(query.update({ secret: 'new' }), /updateSensitive/);
+  const updateOptions = { updateSensitive: ['secret'], returning: ['secret'] };
+  await assert.rejects(query.update({ secret: 'new' }, updateOptions), /includeSensitive/);
+  assert.deepEqual(
+    await query.includeSensitive('secret').update({ secret: 'new' }, updateOptions),
+    {
+      rowCount: 1,
+      rows: [{ secret: 'new' }],
+    }
+  );
 });
 
 test('rejects unknown, virtual, missing and malformed fields and invalid values', async () => {

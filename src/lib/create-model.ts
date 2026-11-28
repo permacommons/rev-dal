@@ -267,6 +267,13 @@ export function initializeManifestModels(dal: DataAccessLayer): void {
   }
 }
 
+type KnownProperties<T> = {
+  [K in keyof T as string extends K ? never : K]: T[K];
+};
+
+type MethodConstructor<T> = KnownProperties<T> &
+  (T extends new (...args: infer Args) => infer Instance ? new (...args: Args) => Instance : never);
+
 /**
  * Helper to define static methods with properly typed `this` context.
  *
@@ -289,17 +296,22 @@ export function initializeManifestModels(dal: DataAccessLayer): void {
  */
 export function defineStaticMethods<Manifest extends ModelManifest, Methods extends object>(
   _manifest: Manifest,
-  methods: Methods & ThisType<InferConstructor<Manifest> & Methods>
+  methods: Methods & ThisType<MethodConstructor<InferConstructor<Manifest>> & Methods>
 ): Methods {
   return methods;
 }
+
+// Method bivariance preserves explicit parameter annotations while supplying
+// unknown for unannotated parameters in strict consumers.
+type ContextualInstanceMethod = { call(...args: unknown[]): unknown }['call'];
 
 /**
  * Helper to define instance methods with properly typed `this` context.
  *
  * This is a zero-cost abstraction - at runtime it just returns the methods object.
- * At compile-time, it provides TypeScript with ThisType<InferInstance<Manifest> & Methods>
- * so that `this` inside your methods is correctly typed as the model instance.
+ * The model schema supplies fields on `this`, and unannotated parameters are
+ * unknown. Sibling method names are available on `this` while the object is
+ * being inferred. The returned map preserves the inferred method signatures.
  *
  * @param manifest - Model manifest to derive types from
  * @param methods - Instance methods with `this` bound to model instances
@@ -317,8 +329,14 @@ export function defineStaticMethods<Manifest extends ModelManifest, Methods exte
  */
 export function defineInstanceMethods<
   Manifest extends ModelManifest,
-  Methods extends Record<string, InstanceMethod>,
->(_manifest: Manifest, methods: Methods & ThisType<InferInstance<Manifest> & Methods>): Methods {
+  Methods extends Record<Names, ContextualInstanceMethod>,
+  Names extends PropertyKey = keyof Methods,
+>(
+  _manifest: Manifest,
+  methods: Methods &
+    Record<Names, ContextualInstanceMethod> &
+    ThisType<KnownProperties<InferInstance<Manifest>> & Record<Names, (...args: unknown[]) => any>>
+): Methods {
   return methods;
 }
 

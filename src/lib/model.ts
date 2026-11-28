@@ -1,10 +1,11 @@
 import isUUID from 'is-uuid';
-
 import { cloneRowValue } from './clone.js';
 import { convertPostgreSQLError, DocumentNotFound, RevisionConflictError } from './errors.js';
 import type {
   DataAccessLayer,
   DeleteOptions,
+  GetOptions,
+  InsertIfAbsentOptions,
   JsonObject,
   ModelConstructor,
   ModelInstance,
@@ -12,6 +13,7 @@ import type {
   ModelViewBuilder,
   ModelViewDefinition,
   ModelViewFetchOptions,
+  ReadOptions,
   RevisionActor,
   RevisionMetadata,
   SaveOptions,
@@ -20,6 +22,8 @@ import type {
 import QueryBuilder from './query-builder.js';
 import type { ModelConstructorLike } from './revision.js';
 import revision from './revision.js';
+import { columnReference } from './sql-identifiers.js';
+import { SqlResultColumns } from './sql-results.js';
 import { assertTransactionClient, type QueryExecutor, runInTransaction } from './transaction.js';
 
 /**
@@ -35,10 +39,6 @@ export interface ModelSchemaField<TValue = unknown> {
   defaultValue?: TValue | (() => TValue);
   getDefault?: () => TValue;
 }
-
-type GetOptions = JsonObject & {
-  includeSensitive?: string[];
-};
 
 /**
  * Normalised schema map used by the DAL. Keys are camelCase property names,
@@ -86,6 +86,60 @@ type RevisionHandlerName = 'newRevision' | 'deleteAllRevisions';
 type RevisionHandlerMap<TInstance extends ModelInstanceCore<JsonObject, JsonObject>> = Partial<
   Record<RevisionHandlerName, (this: TInstance, ...args: unknown[]) => unknown>
 >;
+
+function conflictInsert<TData extends JsonObject, TVirtual extends JsonObject>(
+  model: ModelRuntime<TData, TVirtual>,
+  data: Partial<TData>,
+  options: InsertIfAbsentOptions<TData>,
+  operation: string,
+  checkAdditionalFields?: (checkField: (field: string) => string) => void
+) {
+  assertTransactionClient(options.transaction);
+  if (Object.hasOwn(model.schema, '_revID')) {
+    throw new Error(`${operation} is not supported for revisioned models.`);
+  }
+  const checkField = (field: string): string => {
+    if (!Object.hasOwn(model.schema, field) || model.schema[field].isVirtual) {
+      throw new Error(
+        `Invalid persisted schema field '${field}' in ${operation === 'Upsert' ? 'upsert' : operation}.`
+      );
+    }
+    return model._getDbFieldName(field);
+  };
+  const { conflictFields } = options;
+  if (
+    !Array.isArray(conflictFields) ||
+    conflictFields.length === 0 ||
+    new Set(conflictFields).size !== conflictFields.length
+  ) {
+    throw new Error('conflictFields must be a non-empty array of distinct schema fields.');
+  }
+  const conflictColumns = conflictFields.map(field =>
+    columnReference(checkField(field), 'exact-identifier')
+  );
+  for (const field of Object.keys(data)) checkField(field);
+  checkAdditionalFields?.(checkField);
+  const instance = new model(data as Partial<TData & TVirtual>) as unknown as Model<
+    TData,
+    TVirtual
+  >;
+  instance._validate();
+  for (const field of conflictFields) {
+    if (instance.getValue(field) == null) {
+      throw new Error(`${operation} conflict field '${field}' requires a non-null value.`);
+    }
+  }
+  const fields = Object.keys(model.schema)
+    .filter(field => !model.schema[field].isVirtual)
+    .map(field => model._getDbFieldName(field))
+    .filter(field => instance._data[field] !== undefined);
+  return {
+    sql: `INSERT INTO ${model.tableName} (${fields.map(field => columnReference(field, 'exact-identifier')).join(', ')})
+         VALUES (${fields.map((_, index) => `$${index + 1}`).join(', ')})
+         ON CONFLICT (${conflictColumns.join(', ')})`,
+    values: fields.map(field => instance._data[field]),
+  };
+}
 
 /**
  * Base Model class for PostgreSQL DAL
@@ -541,6 +595,14 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
         ? safeColumns.map(column => `${prefix}${column}`).join(', ')
         : `${prefix}*`;
 
+    const wildcardColumns = safeColumns.length
+      ? []
+      : (await this.dal.query(`SELECT * FROM ${targetTableName} LIMIT 0`)).fields.map(field =>
+          columnReference(field.name, 'exact-identifier')
+        );
+    const metadata = new SqlResultColumns([...safeColumns, ...wildcardColumns]);
+    let sourceAlias: string;
+
     // Build query based on relation type
     let query: string;
     const params: unknown[] = uniqueIds;
@@ -557,10 +619,12 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
 
       const placeholders = uniqueIds.map((_, index) => `$${index + 1}`).join(', ');
 
+      sourceAlias = metadata.add(`j.${junctionSourceColumn}`);
+
       // Build SELECT with junction table join
       query = `
         SELECT
-          j.${junctionSourceColumn} AS __source_id,
+          ${metadata.sql.join(', ')},
           ${targetColumns('t.')}
         FROM ${targetTableName} t
         JOIN ${junctionTableName} j ON t.${targetColumn} = j.${junctionTargetColumn}
@@ -580,9 +644,10 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
 
       const placeholders = uniqueIds.map((_, index) => `$${index + 1}`).join(', ');
 
+      sourceAlias = metadata.add(targetColumn);
       query = `
         SELECT
-          ${targetColumn} AS __source_id,
+          ${metadata.sql.join(', ')},
           ${targetColumns('')}
         FROM ${targetTableName}
         WHERE ${targetColumn} IN (${placeholders})
@@ -602,14 +667,14 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
 
     // Group results by source ID
     result.rows.forEach(row => {
-      const sourceId = (row as Record<string, unknown>).__source_id as string;
+      const sourceId = (row as Record<string, unknown>)[sourceAlias] as string;
       if (!sourceId || typeof sourceId !== 'string') {
         return;
       }
 
-      // Create instance from row (excluding our __source_id marker)
+      // Strip only the allocated metadata column.
       const rowData = { ...row };
-      delete (rowData as Record<string, unknown>).__source_id;
+      delete (rowData as Record<string, unknown>)[sourceAlias];
 
       // Manifest models provide createFromRow(); fall back to _createInstance()
       const target = TargetModel as typeof TargetModel & {
@@ -845,11 +910,38 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
   static async get<TData extends JsonObject = JsonObject, TVirtual extends JsonObject = JsonObject>(
     this: ModelRuntime<TData, TVirtual>,
     id: string,
-    options: GetOptions = {}
+    options: GetOptions = {},
+    readOptions?: ReadOptions
   ): Promise<Model<TData, TVirtual>> {
-    // Extract includeSensitive option, rest are join options
     const { includeSensitive, ...joinOptions } = options;
+    const transactionRelation = this._relations.has('transaction');
+    const forUpdateRelation = this._relations.has('forUpdate');
+    const transaction =
+      readOptions?.transaction !== undefined
+        ? readOptions.transaction
+        : transactionRelation
+          ? undefined
+          : joinOptions.transaction;
+    const forUpdate =
+      readOptions?.forUpdate !== undefined
+        ? readOptions.forUpdate
+        : forUpdateRelation
+          ? false
+          : joinOptions.forUpdate;
+    if (!transactionRelation) {
+      delete joinOptions.transaction;
+    }
+    if (!forUpdateRelation) {
+      delete joinOptions.forUpdate;
+    }
     const builder = this.filterWhere({}).includeDeleted().includeStale();
+    if (transaction != null) {
+      if (typeof transaction === 'boolean') {
+        throw new TypeError('transaction must be a checked-out PostgreSQL client.');
+      }
+      builder.withTransaction(transaction as Parameters<typeof builder.withTransaction>[0]);
+    }
+    if (forUpdate === true) builder.forUpdate();
     const idField = 'id' as Extract<keyof TData, string>;
 
     if (isUUID.v4(id)) {
@@ -883,12 +975,20 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
   static async getAll<
     TData extends JsonObject = JsonObject,
     TVirtual extends JsonObject = JsonObject,
-  >(this: ModelRuntime<TData, TVirtual>, ...ids: string[]): Promise<Array<Model<TData, TVirtual>>> {
+  >(
+    this: ModelRuntime<TData, TVirtual>,
+    first?: string | ReadOptions,
+    ...remainingIds: string[]
+  ): Promise<Array<Model<TData, TVirtual>>> {
+    const options = typeof first === 'object' ? first : undefined;
+    const ids = typeof first === 'string' ? [first, ...remainingIds] : remainingIds;
     if (ids.length === 0) {
       return [];
     }
 
     const builder = this.filterWhere({}).includeDeleted().includeStale();
+    if (options?.transaction != null) builder.withTransaction(options.transaction);
+    if (options?.forUpdate) builder.forUpdate();
     const idField = 'id' as Extract<keyof TData, string>;
     const cast = ids.length > 0 && ids.every(id => isUUID.v4(id)) ? 'uuid[]' : undefined;
 
@@ -931,63 +1031,42 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     data: Partial<TData>,
     options: UpsertOptions<TData>
   ): Promise<ModelInstance<TData, TVirtual>> {
-    assertTransactionClient(options.transaction);
-    if (Object.hasOwn(this.schema, '_revID')) {
-      throw new Error('Upsert is not supported for revisioned models.');
-    }
-    const quote = (identifier: string): string => `"${identifier.replaceAll('"', '""')}"`;
-    const checkField = (field: string): string => {
-      if (!Object.hasOwn(this.schema, field) || this.schema[field].isVirtual) {
-        throw new Error(`Invalid persisted schema field '${field}' in upsert.`);
+    const insert = conflictInsert(this, data, options, 'Upsert', checkField => {
+      const { updateFields } = options;
+      if (
+        !Array.isArray(updateFields) ||
+        updateFields.length === 0 ||
+        new Set(updateFields).size !== updateFields.length
+      ) {
+        throw new Error('updateFields must be a non-empty array of distinct schema fields.');
       }
-      return this._getDbFieldName(field);
-    };
-    const checkList = (fields: readonly string[], name: string): void => {
-      if (!Array.isArray(fields) || fields.length === 0 || new Set(fields).size !== fields.length) {
-        throw new Error(`${name} must be a non-empty array of distinct schema fields.`);
+      for (const field of [
+        ...updateFields,
+        ...(options.updateSensitive ?? []),
+        ...(options.includeSensitive ?? []),
+      ]) {
+        checkField(field);
       }
-      for (const field of fields) checkField(field);
-    };
-    checkList(options.conflictFields, 'conflictFields');
-    checkList(options.updateFields, 'updateFields');
-    for (const field of Object.keys(data)) checkField(field);
-    for (const field of [...(options.updateSensitive ?? []), ...(options.includeSensitive ?? [])]) {
-      checkField(field);
-    }
-    for (const field of options.updateFields) {
-      if (!Object.hasOwn(data, field) || data[field] === undefined) {
-        throw new Error(`Upsert update field '${field}' requires an explicit insert value.`);
+      for (const field of updateFields) {
+        if (!Object.hasOwn(data, field) || data[field] === undefined) {
+          throw new Error(`Upsert update field '${field}' requires an explicit insert value.`);
+        }
+        if (this.schema[field].isSensitive && !options.updateSensitive?.includes(field)) {
+          throw new Error(`Upsert update of sensitive field '${field}' requires updateSensitive.`);
+        }
       }
-      if (this.schema[field].isSensitive && !options.updateSensitive?.includes(field)) {
-        throw new Error(`Upsert update of sensitive field '${field}' requires updateSensitive.`);
-      }
-    }
-    const instance = new this(data as Partial<TData & TVirtual>) as unknown as Model<
-      TData,
-      TVirtual
-    >;
-    instance._validate();
-    for (const field of options.conflictFields) {
-      if (instance.getValue(field) == null) {
-        throw new Error(`Upsert conflict field '${field}' requires a non-null value.`);
-      }
-    }
-    const fields = Object.keys(this.schema)
-      .filter(field => !this.schema[field].isVirtual)
-      .map(field => checkField(field))
-      .filter(field => instance._data[field] !== undefined);
+    });
     const updates = options.updateFields.map(field => {
-      const column = quote(checkField(field));
+      const column = columnReference(this._getDbFieldName(field), 'exact-identifier');
       return `${column} = EXCLUDED.${column}`;
     });
-    const returning = this.getColumnNames([...(options.includeSensitive ?? [])]).map(quote);
+    const returning = this.getColumnNames([...(options.includeSensitive ?? [])]).map(field =>
+      columnReference(field, 'exact-identifier')
+    );
     try {
       const result = await this.dal.query(
-        `INSERT INTO ${this.tableName} (${fields.map(quote).join(', ')})
-         VALUES (${fields.map((_, index) => `$${index + 1}`).join(', ')})
-         ON CONFLICT (${options.conflictFields.map(field => quote(checkField(field))).join(', ')})
-         DO UPDATE SET ${updates.join(', ')} RETURNING ${returning.join(', ')}`,
-        fields.map(field => instance._data[field]),
+        `${insert.sql} DO UPDATE SET ${updates.join(', ')} RETURNING ${returning.join(', ')}`,
+        insert.values,
         options.transaction ?? null
       );
       const persisted = this._createInstance(result.rows[0]) as unknown as Model<TData, TVirtual>;
@@ -1000,6 +1079,28 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
       persisted._trackOriginalValues();
       persisted.generateVirtualValues();
       return persisted as unknown as ModelInstance<TData, TVirtual>;
+    } catch (error) {
+      throw convertPostgreSQLError(error);
+    }
+  }
+
+  /** Insert a non-revisioned row once, leaving a conflicting row intact. */
+  static async insertIfAbsent<
+    TData extends JsonObject = JsonObject,
+    TVirtual extends JsonObject = JsonObject,
+  >(
+    this: ModelRuntime<TData, TVirtual>,
+    data: Partial<TData>,
+    options: InsertIfAbsentOptions<TData>
+  ): Promise<boolean> {
+    const insert = conflictInsert(this, data, options, 'insertIfAbsent');
+    try {
+      const result = await this.dal.query(
+        `${insert.sql} DO NOTHING`,
+        insert.values,
+        options.transaction ?? null
+      );
+      return result.rowCount === 1;
     } catch (error) {
       throw convertPostgreSQLError(error);
     }
@@ -1370,7 +1471,7 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     const values = fields.map(key => archive[key]);
     const placeholders = fields.map((_, index) => `$${index + 1}`);
     const query = `
-      INSERT INTO ${tableName} (${fields.join(', ')})
+      INSERT INTO ${tableName} (${fields.map(field => columnReference(field, 'configured-sql')).join(', ')})
       VALUES (${placeholders.join(', ')})
     `;
 
@@ -1734,7 +1835,7 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     const placeholders = fields.map((_, index) => `$${index + 1}`);
 
     const query = `
-      INSERT INTO ${tableName} (${fields.join(', ')})
+      INSERT INTO ${tableName} (${fields.map(field => columnReference(field, 'configured-sql')).join(', ')})
       VALUES (${placeholders.join(', ')})
       RETURNING *
     `;
@@ -1790,7 +1891,9 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     }
 
     const values = changedFields.map(key => this._data[key]);
-    const setClause = changedFields.map((key, index) => `${key} = $${index + 1}`);
+    const setClause = changedFields.map(
+      (key, index) => `${columnReference(key, 'configured-sql')} = $${index + 1}`
+    );
 
     const client = options.transaction ?? null;
     const params = [...values, this.id];

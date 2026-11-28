@@ -1,17 +1,42 @@
 import { cloneRowValue } from './clone.js';
 import { convertPostgreSQLError } from './errors.js';
+import { createOperators, isOperatorToken } from './filter-operator.js';
 import type Model from './model.js';
 import type { ModelRuntime } from './model.js';
+import { resolveModelLookupName } from './model-registry.js';
 import type {
+  CompositeFeedCursor,
   DataAccessLayer,
   DeleteOptions,
+  FilteredUpdateOptions,
+  FilteredUpdateResult,
+  FilterWhereLiteral,
+  FilterWhereOperators,
   JsonObject,
   ModelConstructor,
   ModelInstance,
+  PersistedModelData,
   ProjectedQuery,
+  RevisionFieldMap,
+  SelectableData,
+  SelectableModelData,
 } from './model-types.js';
 import { debug } from './runtime.js';
-import { NumberType } from './type.js';
+import {
+  columnReference,
+  effectivePostgresIdentifier,
+  isConfiguredIdentifier,
+  postgresIdentifierParts,
+  quoteIdentifier,
+  renderParameterCast,
+} from './sql-identifiers.js';
+import { SqlResultColumns } from './sql-results.js';
+import {
+  assertActiveTransaction,
+  assertTransactionClient,
+  type QueryExecutor,
+} from './transaction.js';
+import { ArrayType, NumberType } from './type.js';
 
 type PredicateValue = unknown;
 
@@ -22,12 +47,64 @@ type IncrementResult<TRow extends JsonObject> = {
 
 type SortDirection = 'ASC' | 'DESC';
 
-/**
- * Separates relation and column in the aliases of inline-joined columns
- * (`"thing.id"`). Column and relation names are plain identifiers, which can't
- * contain it, so a joined column can never be mistaken for a main-table column.
- */
-const JOIN_ALIAS_SEPARATOR = '.';
+interface SqlTableReference {
+  readonly sql: string;
+  qualify(columnSql: string): string;
+}
+
+function sqlTableReference(sql: string): SqlTableReference {
+  return { sql, qualify: columnSql => `${sql}.${columnSql}` };
+}
+
+function tableReferencesConflict(left: string, right: string): boolean {
+  const leftParts = postgresIdentifierParts(left);
+  const rightParts = postgresIdentifierParts(right);
+  return (
+    leftParts.at(-1) === rightParts.at(-1) &&
+    (leftParts.length === 1 ||
+      rightParts.length === 1 ||
+      JSON.stringify(leftParts) === JSON.stringify(rightParts))
+  );
+}
+
+class SqlAliases {
+  private readonly reserved: Set<string>;
+  private readonly generated = new Set<string>();
+
+  constructor(references: string[] = []) {
+    this.reserved = new Set(references.map(effectivePostgresIdentifier));
+  }
+
+  reserve(reference: string | undefined): void {
+    if (reference) this.reserved.add(effectivePostgresIdentifier(reference));
+  }
+
+  allocate(preferred: string): string {
+    let name = preferred;
+    while (this.reserved.has(effectivePostgresIdentifier(name))) name += '_';
+    this.reserve(name);
+    this.generated.add(effectivePostgresIdentifier(name));
+    return quoteIdentifier(name);
+  }
+
+  isGenerated(reference: string): boolean {
+    return this.generated.has(effectivePostgresIdentifier(reference));
+  }
+
+  copy(): SqlAliases {
+    const copy = new SqlAliases();
+    for (const name of this.reserved) copy.reserved.add(name);
+    for (const name of this.generated) copy.generated.add(name);
+    return copy;
+  }
+}
+
+interface JoinedTarget {
+  reference: string;
+  present: string;
+}
+
+type FilterSemantics = 'batch' | 'correlated';
 
 /**
  * Validate a LIMIT/OFFSET value. Anything other than a non-negative safe
@@ -116,7 +193,19 @@ interface RawPredicate extends JsonObject {
   values?: unknown[];
 }
 
-type Predicate = BasicPredicate | GroupPredicate | RawPredicate;
+interface TuplePredicate extends JsonObject {
+  type: 'tuple';
+  columns: readonly [string, string];
+  operator: '>' | '<';
+  values: readonly [string, string];
+}
+
+interface ExistsPredicate extends JsonObject {
+  type: 'exists';
+  correlation: CorrelationSpec;
+}
+
+type Predicate = BasicPredicate | GroupPredicate | RawPredicate | TuplePredicate | ExistsPredicate;
 
 interface RelationJoinInfo extends JsonObject {
   type: 'through' | 'direct';
@@ -124,6 +213,8 @@ interface RelationJoinInfo extends JsonObject {
   baseTable: string;
   hasRevisions: boolean;
   condition: string;
+  targetConditionKind: 'equality' | 'custom';
+  junctionConditionKind?: 'equality' | 'custom';
   sourceColumn: string;
   targetColumn: string;
   cardinality: 'one' | 'many';
@@ -150,13 +241,69 @@ interface JoinApplySpec {
   without: string[];
   order: Array<{ field: string; direction: SortDirection }>;
   limit: number | null;
+  limitStrategy: 'window' | 'lateral';
+  includeStale: boolean;
+  includeDeleted: boolean;
+  revisionFilters: Array<{ field: string; value: unknown }>;
+  correlations: CorrelationSpec[];
 }
 
-/** Column names that are safe to interpolate into SQL. */
-const SAFE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+type CorrelationSpec = {
+  model: { tableName: string };
+  options: CorrelatedQueryOptions<JsonObject, JsonObject>;
+};
 
-/** Column added to batch-join rows to rank them per parent for `limit()`. */
-const JOIN_RANK_ALIAS = '_join_rank';
+type BatchLiteral<Data extends JsonObject> = {
+  [Field in keyof Data]?:
+    | FilterWhereLiteral<Data, FilterWhereOperators<Data>>[Field]
+    | (Extract<Data[Field], readonly unknown[]> extends never
+        ? readonly NonNullable<Data[Field]>[]
+        : never)
+    | null;
+};
+
+type CorrelatedLiteral<Data extends JsonObject> = {
+  [Field in keyof Data]?: FilterWhereLiteral<Data, FilterWhereOperators<Data>>[Field] | null;
+};
+
+const correlationOperators = ['=', '<>', '<', '<=', '>', '>=', 'IS NOT DISTINCT FROM'] as const;
+type CorrelationOperator = (typeof correlationOperators)[number];
+type CorrelationFields<Data> = Extract<keyof Data, string>;
+type CorrelationField<Data> =
+  | CorrelationFields<Data>
+  | {
+      coalesce: readonly [
+        CorrelationFields<Data>,
+        CorrelationFields<Data>,
+        ...CorrelationFields<Data>[],
+      ];
+    };
+
+export interface CorrelatedQueryOptions<
+  Inner extends JsonObject,
+  Outer extends JsonObject,
+  InnerComparison extends JsonObject = Inner,
+> {
+  correlate: readonly [
+    readonly [CorrelationField<InnerComparison>, CorrelationOperator, CorrelationField<Outer>],
+    ...(readonly [
+      CorrelationField<InnerComparison>,
+      CorrelationOperator,
+      CorrelationField<Outer>,
+    ])[],
+  ];
+  filterWhere?: CorrelatedLiteral<Inner>;
+  revisionData?: CorrelatedLiteral<RevisionFieldMap>;
+  includeStale?: boolean;
+  includeDeleted?: boolean;
+  not?: boolean;
+}
+
+export type ModelCorrelationOptions<Target, Outer extends JsonObject> = CorrelatedQueryOptions<
+  PersistedModelData<Target>,
+  Outer,
+  SelectableModelData<Target>
+>;
 
 /**
  * Whether a value can be compared with `=` (or `= ANY` for arrays) in a
@@ -165,6 +312,10 @@ const JOIN_RANK_ALIAS = '_join_rank';
 function isJoinFilterValue(value: unknown): boolean {
   if (value === null || value instanceof Date) return true;
   if (Array.isArray(value)) return value.every(item => item === null || isJoinFilterValue(item));
+  if (value !== null && typeof value === 'object') {
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  }
   return ['string', 'number', 'boolean', 'bigint'].includes(typeof value);
 }
 
@@ -176,39 +327,101 @@ function isJoinFilterValue(value: unknown): boolean {
  * @param applyFn The `_apply` callback from a join specification
  * @returns The recorded specification, or null when there is no callback
  */
-function recordJoinApply(applyFn: unknown): JoinApplySpec | null {
+function recordJoinApply(
+  applyFn: unknown,
+  schema?: Record<string, { validate(value: unknown, fieldName?: string): unknown }>
+): JoinApplySpec | null {
   if (typeof applyFn !== 'function') {
     return null;
   }
 
-  const spec: JoinApplySpec = { filters: [], without: [], order: [], limit: null };
+  const spec: JoinApplySpec = {
+    filters: [],
+    revisionFilters: [],
+    without: [],
+    order: [],
+    limit: null,
+    limitStrategy: 'window',
+    includeStale: false,
+    includeDeleted: false,
+    correlations: [],
+  };
 
-  const addFilter = (literal: Record<string, unknown>): JoinApplyBuilder => {
+  const recordFilters = (
+    literal: Record<string, unknown>,
+    destination: JoinApplySpec['filters']
+  ) => {
     if (!literal || typeof literal !== 'object' || Array.isArray(literal)) {
       throw new TypeError('_apply filterWhere() expects an object of field values.');
     }
     for (const [field, value] of Object.entries(literal)) {
       if (value === undefined) continue;
-      if (!isJoinFilterValue(value)) {
+      if (!isJoinFilterValue(value) && !isOperatorToken(value)) {
         throw new TypeError(
           `_apply filterWhere() supports plain values, null and arrays; '${field}' has an ` +
-            'unsupported value (operator helpers are not supported in joins).'
+            'unsupported value.'
         );
       }
-      spec.filters.push({ field, value });
+      if (
+        schema &&
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        !(value instanceof Date) &&
+        !isOperatorToken(value)
+      ) {
+        try {
+          const definition = schema[field];
+          if (!definition) throw new TypeError('Unknown batch filter field.');
+          definition.validate(value, field);
+        } catch {
+          throw new TypeError(
+            `_apply filterWhere() has an object value incompatible with '${field}'.`
+          );
+        }
+      }
+      destination.push({ field, value });
     }
+  };
+
+  const addFilter: JoinApplyBuilder['filterWhere'] = literal => {
+    recordFilters(literal, spec.filters);
     return builder;
   };
 
   const builder: JoinApplyBuilder = {
+    ops: createOperators<JsonObject & RevisionFieldMap>(),
     filterWhere: addFilter,
     filter: addFilter,
+    revisionData(literal) {
+      recordFilters(literal, spec.revisionFilters);
+      return this;
+    },
+    includeStale() {
+      spec.includeStale = true;
+      return this;
+    },
+    includeDeleted() {
+      spec.includeDeleted = true;
+      return this;
+    },
+    whereExists(model, options) {
+      spec.correlations.push({
+        model,
+        options: options as CorrelatedQueryOptions<JsonObject, JsonObject>,
+      });
+      return this;
+    },
     without(fields) {
       spec.without.push(...(Array.isArray(fields) ? fields : [fields]));
       return builder;
     },
-    limit(count) {
+    limit(count, { strategy = 'window' } = {}) {
+      if (strategy !== 'window' && strategy !== 'lateral') {
+        throw new TypeError('Batch limit strategy must be window or lateral.');
+      }
       spec.limit = assertRowCount(count, 'LIMIT');
+      spec.limitStrategy = strategy;
       return builder;
     },
     orderBy(field, direction = 'ASC') {
@@ -232,19 +445,27 @@ function recordJoinApply(applyFn: unknown): JoinApplySpec | null {
  *
  * The callback is run once against a builder that records these calls; the
  * recorded arguments then shape the batch query for the related records:
- * - `filterWhere` / `filter` - equality filters (null → IS NULL, array → any of)
+ * - `filterWhere` / `filter` - equality filters, with bare-array membership for scalar fields
  * - `without` - exclude fields from results
  * - `limit` - cap the number of related records per parent row
  * - `orderBy` / `asc` / `desc` - sort related records
  */
-export interface JoinApplyBuilder {
-  filterWhere(literal: Record<string, unknown>): JoinApplyBuilder;
-  filter(literal: Record<string, unknown>): JoinApplyBuilder;
-  without(fields: string | string[]): JoinApplyBuilder;
-  limit(count: number): JoinApplyBuilder;
-  orderBy(field: string, direction?: 'ASC' | 'DESC'): JoinApplyBuilder;
-  asc(field: string): JoinApplyBuilder;
-  desc(field: string): JoinApplyBuilder;
+export interface JoinApplyBuilder<Data extends JsonObject = JsonObject> {
+  readonly ops: FilterWhereOperators<Data & RevisionFieldMap>;
+  filterWhere(literal: BatchLiteral<Data>): this;
+  filter(literal: BatchLiteral<Data>): this;
+  revisionData(literal: BatchLiteral<RevisionFieldMap>): this;
+  includeStale(): this;
+  includeDeleted(): this;
+  whereExists<Target extends { tableName: string }>(
+    model: Target,
+    options: ModelCorrelationOptions<Target, Data>
+  ): this;
+  without(fields: string | string[]): this;
+  limit(count: number, options?: { strategy?: 'window' | 'lateral' }): this;
+  orderBy(field: CorrelationFields<Data>, direction?: 'ASC' | 'DESC'): this;
+  asc(field: CorrelationFields<Data>): this;
+  desc(field: CorrelationFields<Data>): this;
 }
 
 /**
@@ -333,7 +554,11 @@ class QueryBuilder<
   _groupBy: string[];
   _joinSpecs?: Array<Record<string, unknown>>;
   _simpleJoins?: Record<string, RelationJoinInfo>;
+  _joinedTargets?: Record<string, JoinedTarget>;
+  _aliases?: SqlAliases;
   _complexJoins?: Record<string, ComplexJoinSpec>;
+  _transaction?: QueryExecutor;
+  _forUpdate = false;
 
   constructor(
     modelClass: QueryModel<TData, TVirtual, TInstance, TRelations>,
@@ -366,6 +591,29 @@ class QueryBuilder<
     return this;
   }
 
+  withTransaction(transaction: QueryExecutor): this {
+    assertTransactionClient(transaction);
+    if (!transaction) throw new TypeError('withTransaction() requires a transaction client.');
+    this._transaction = transaction;
+    return this;
+  }
+
+  forUpdate(): this {
+    this._forUpdate = true;
+    return this;
+  }
+
+  whereExists<Target extends { tableName: string }>(
+    model: Target,
+    options: ModelCorrelationOptions<Target, SelectableData<TData, TInstance>>
+  ): this {
+    this._where.push({
+      type: 'exists',
+      correlation: { model, options: options as CorrelationSpec['options'] },
+    });
+    return this;
+  }
+
   /** Compile an independent, terminal projection without model hydration. */
   _project(fields: readonly string[]): ProjectedQuery<Record<string, unknown>> {
     if (!fields.length) throw new TypeError('select() requires at least one field.');
@@ -376,39 +624,203 @@ class QueryBuilder<
     ) {
       throw new TypeError('select() cannot be combined with getJoin() or groupBy().');
     }
-    const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
-    const selected = [...new Set(fields)];
-    const columns = selected.map(field => {
-      const definition = Object.hasOwn(this.modelClass.schema, field)
-        ? this.modelClass.schema[field]
-        : undefined;
-      if (!definition || definition.isVirtual) {
-        throw new TypeError(`select() requires a persisted model field; received '${field}'.`);
-      }
-      if (definition.isSensitive && !this._includeSensitive.includes(field)) {
-        throw new TypeError(`select('${field}') requires includeSensitive('${field}').`);
-      }
-      const column = this._resolveFieldName(field);
-      if (typeof column !== 'string') throw new TypeError('Invalid selected column.');
-      return `${this.tableName.split('.').map(quote).join('.')}.${quote(column)} AS ${quote(field)}`;
-    });
-
-    // Compile SQL now: later builder mutations, including nested predicate values,
-    // cannot affect this query. The original SELECT list and limit stay intact.
+    const results = new SqlResultColumns();
+    const read = results.select(
+      fields,
+      field => `${this.tableName}.${this._readableColumn(field, 'select')}`
+    );
     const snapshot = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+    return snapshot._compileProjection(results.sql, read);
+  }
+
+  _projectRelations(
+    fields: readonly string[],
+    relations: Record<
+      string,
+      { fields: readonly string[]; includeSensitive?: readonly string[] } | undefined
+    >
+  ): ProjectedQuery<Record<string, unknown>> {
+    if (
+      this._groupBy.length ||
+      Object.keys(this._complexJoins ?? {}).length ||
+      Object.values(this._simpleJoins ?? {}).some(join => join.cardinality !== 'one')
+    ) {
+      throw new TypeError('selectRelated() requires a root query with only to-one joins.');
+    }
+    const snapshot = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+    snapshot._joins = [...this._joins];
+    snapshot._joinedTargets = { ...this._joinedTargets };
+    snapshot._aliases = this._aliasAllocator().copy();
+    snapshot._simpleJoins = Object.assign(Object.create(null), this._simpleJoins);
+    const rootFields = [...new Set(fields)];
+    const results = new SqlResultColumns();
+    const readRoot = results.select(
+      rootFields,
+      field => `${this.tableName}.${this._readableColumn(field, 'selectRelated')}`
+    );
+    const requested = Object.entries(relations).flatMap(([name, selection]) =>
+      selection === undefined ? [] : [{ name, selection, join: snapshot._getJoinInfo(name) }]
+    );
+    const readers = requested.map(({ name, selection, join }, index) => {
+      if (rootFields.includes(name))
+        throw new TypeError(`Projection field '${name}' clashes with a relation.`);
+      if (!join || join.cardinality !== 'one') {
+        throw new TypeError(
+          `selectRelated() requires a declared to-one relation; received '${name}'.`
+        );
+      }
+      if (!selection.fields.length) throw new TypeError(`Select at least one field on '${name}'.`);
+      const target = snapshot._getRelatedModel(name, join);
+      if (!target) throw new Error(`Related model not found for relation '${name}'.`);
+      let joined = snapshot._joinedTargets?.[name];
+      if (!Object.hasOwn(snapshot._simpleJoins ?? {}, name)) {
+        joined = snapshot._inlineJoinConflict(join)
+          ? snapshot._addInlineJoin(join, { name, index })
+          : snapshot._addSimpleJoin(name);
+      }
+      const { reference, present } = joined!;
+
+      const marker = results.add(`(${present})`);
+      const readFields = results.select(selection.fields, field => {
+        const definition = Object.hasOwn(target.schema, field) ? target.schema[field] : undefined;
+        if (!definition || definition.isVirtual) {
+          throw new TypeError(
+            `selectRelated() requires a persisted field on '${name}'; received '${field}'.`
+          );
+        }
+        if (definition.isSensitive && !selection.includeSensitive?.includes(field)) {
+          throw new TypeError(
+            `Selecting '${name}.${field}' requires the relation's includeSensitive option.`
+          );
+        }
+        return columnReference(target._getDbFieldName(field), 'configured-identifier', reference);
+      });
+      return {
+        name,
+        read: (row: JsonObject) => (row[marker] ? Object.freeze(readFields(row)) : null),
+      };
+    });
+    if (!results.sql.length) throw new TypeError('selectRelated() requires at least one field.');
+    return snapshot._compileProjection(results.sql, row =>
+      Object.fromEntries([
+        ...Object.entries(readRoot(row)),
+        ...readers.map(({ name, read }) => [name, read(row)]),
+      ])
+    );
+  }
+
+  _aliasAllocator(): SqlAliases {
+    return (this._aliases ??= new SqlAliases([this.tableName]));
+  }
+
+  _reserveDeclaredJoinTables(aliases: SqlAliases): RelationJoinInfo[] {
+    const declared = this.modelClass
+      .getRelations()
+      .flatMap(({ name }) => this._getJoinInfo(name) ?? []);
+    for (const join of declared) {
+      aliases.reserve(join.table);
+      aliases.reserve(join.joinTable);
+    }
+    return declared;
+  }
+
+  _buildJoinedTarget(
+    join: RelationJoinInfo,
+    reference = join.table
+  ): JoinedTarget & { source: string } {
+    const source = reference === join.table ? join.table : `${join.table} AS ${reference}`;
+    if (join.targetConditionKind === 'equality') {
+      return {
+        source,
+        reference,
+        present: `${columnReference(join.targetColumn, 'configured-sql', reference)} IS NOT NULL`,
+      };
+    }
+    // Reserve identifiers used by ON as well as modeled columns: custom SQL can
+    // reference database columns that are absent from the model schema.
+    const aliases = this._aliasAllocator();
+    const declared = this._reserveDeclaredJoinTables(aliases);
+    const conditions = [
+      join.condition,
+      ...declared.flatMap(info => [
+        info.condition,
+        ...(info.joinTableOn ? [info.joinTableOn] : []),
+      ]),
+    ];
+    const marker = aliases.allocate('__rev_dal_marker');
+    const columnNames = new SqlAliases([
+      ...this.modelClass.getColumnNames(this.modelClass.getSensitiveFieldNames()),
+      ...conditions.flatMap(
+        condition => condition.match(/"(?:[^"]|"")*"|[a-zA-Z_][a-zA-Z_0-9$]*/g) ?? []
+      ),
+    ]);
+    const markerColumn = columnNames.allocate('__rev_dal_present');
+    return {
+      source: `${source} CROSS JOIN (SELECT TRUE AS ${markerColumn}) AS ${marker}`,
+      reference,
+      present: `${marker}.${markerColumn} IS TRUE`,
+    };
+  }
+
+  _addInlineJoin(join: RelationJoinInfo, alias?: { name: string; index: number }): JoinedTarget {
+    const aliases = this._aliasAllocator();
+    aliases.reserve(join.table);
+    aliases.reserve(join.joinTable);
+
+    let targetReference = join.table;
+    let junctionSource = join.joinTable;
+    let junctionCondition = join.joinTableOn;
+    let condition = join.condition;
+
+    if (alias) {
+      if (join.joinTable && join.junctionConditionKind !== 'equality') {
+        throw new Error(`Cannot alias relation '${alias.name}' with a custom junction condition.`);
+      }
+      if (join.targetConditionKind !== 'equality') {
+        throw new Error(`Cannot alias relation '${alias.name}' with a custom join condition.`);
+      }
+      this._reserveDeclaredJoinTables(aliases);
+      targetReference = aliases.allocate(`__rev_dal_relation_${alias.index}`);
+      const column = (reference: string, field: string) =>
+        columnReference(field, 'configured-sql', reference);
+      let source = column(this.tableName, join.sourceColumn);
+      if (join.joinTable && join.joinTableSourceColumn && join.joinTableTargetColumn) {
+        const junctionReference = aliases.allocate(`__rev_dal_junction_${alias.index}`);
+        junctionSource = `${join.joinTable} AS ${junctionReference}`;
+        junctionCondition = `${source} = ${column(junctionReference, join.joinTableSourceColumn)}`;
+        source = column(junctionReference, join.joinTableTargetColumn);
+      }
+      condition = `${source} = ${column(targetReference, join.targetColumn)}`;
+    }
+
+    const target = this._buildJoinedTarget(join, targetReference);
+    if (junctionSource && junctionCondition) {
+      this._joins.push(`LEFT JOIN ${junctionSource} ON ${junctionCondition}`);
+    }
+    if (join.hasRevisions) {
+      if (join.targetConditionKind === 'custom') condition = `(${condition})`;
+      condition += ` AND ${target.reference}._old_rev_of IS NULL AND (${target.reference}._rev_deleted IS NULL OR ${target.reference}._rev_deleted = false)`;
+    }
+    this._joins.push(`LEFT JOIN ${target.source} ON ${condition}`);
+    return target;
+  }
+
+  _compileProjection(
+    columns: string[],
+    read: (row: JsonObject) => JsonObject
+  ): ProjectedQuery<JsonObject> {
+    // Compile now so later mutations of the originating builder cannot alter the projection.
+    const snapshot = this;
     snapshot._select = columns;
     const all = snapshot._buildSelectQuery();
     snapshot._limit = this._limit === 0 ? 0 : 1;
     const first = snapshot._buildSelectQuery();
     all.params = cloneRowValue(all.params);
     first.params = cloneRowValue(first.params);
-    const dal = this.dal;
     const execute = async ({ sql, params }: { sql: string; params: unknown[] }) => {
       try {
-        const result = await dal.query(sql, cloneRowValue(params));
-        return result.rows.map(row =>
-          Object.freeze(Object.fromEntries(selected.map(field => [field, row[field]])))
-        );
+        const result = await snapshot._query(sql, cloneRowValue(params));
+        return result.rows.map(row => Object.freeze(read(row)));
       } catch (error) {
         throw convertPostgreSQLError(error);
       }
@@ -424,6 +836,26 @@ class QueryBuilder<
         onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
       ) => run().then(onfulfilled, onrejected),
     });
+  }
+
+  _persistedField(field: string, operation: string) {
+    const definition = Object.hasOwn(this.modelClass.schema, field)
+      ? this.modelClass.schema[field]
+      : undefined;
+    if (!definition || definition.isVirtual) {
+      throw new TypeError(`${operation}() requires a persisted model field; received '${field}'.`);
+    }
+    const column = this._resolveFieldName(field);
+    if (typeof column !== 'string') throw new TypeError('Invalid persisted column.');
+    return { definition, column };
+  }
+
+  _readableColumn(field: string, operation: string): string {
+    const { definition, column } = this._persistedField(field, operation);
+    if (definition.isSensitive && !this._includeSensitive.includes(field)) {
+      throw new TypeError(`${operation}('${field}') requires includeSensitive('${field}').`);
+    }
+    return columnReference(column, 'configured-identifier');
   }
 
   /**
@@ -595,7 +1027,7 @@ class QueryBuilder<
       return this;
     }
 
-    const valueTransform = placeholder => `(${placeholder}${cast ? `::${cast}` : ''})`;
+    const valueTransform = placeholder => `(${renderParameterCast(placeholder, cast)})`;
     this._addWhereCondition(field, '= ANY', values, { valueTransform });
     return this;
   }
@@ -631,13 +1063,18 @@ class QueryBuilder<
   orderBy(field, direction: SortDirection = 'ASC') {
     const normalizedDirection = normalizeSortDirection(direction);
     let expression = field;
-    if (typeof field === 'string' && !field.includes('(')) {
-      const { table, column } = this._splitFieldReference(field);
-      const resolvedColumn = this._resolvePredicateColumn(table || null, column);
-      if (table) {
-        expression = `${table}.${resolvedColumn}`;
-      } else {
-        expression = resolvedColumn;
+    if (typeof field === 'string') {
+      if (isConfiguredIdentifier(field)) {
+        const column = this._resolveFieldName(field);
+        expression = columnReference(
+          String(column),
+          'configured-sql',
+          this._rootTableReference().sql
+        );
+      } else if (!field.includes('(')) {
+        const { table, column } = this._splitFieldReference(field);
+        const resolvedColumn = this._resolvePredicateColumn(table || null, column);
+        expression = table ? `${table}.${resolvedColumn}` : resolvedColumn;
       }
     }
     this._orderBy.push(`${expression} ${normalizedDirection}`);
@@ -766,7 +1203,7 @@ class QueryBuilder<
    */
   _addSimpleJoin(relationName) {
     if (this._simpleJoins?.[relationName]) {
-      return; // Already joined (e.g. by whereRelated)
+      return this._joinedTargets?.[relationName]; // Already joined (e.g. by whereRelated)
     }
 
     const joinInfo = this._getJoinInfo(relationName);
@@ -783,32 +1220,15 @@ class QueryBuilder<
       );
     }
 
-    if (joinInfo.joinTable && joinInfo.joinTableOn) {
-      this._joins.push(`LEFT JOIN ${joinInfo.joinTable} ON ${joinInfo.joinTableOn}`);
-
-      let targetJoin = `LEFT JOIN ${joinInfo.table} ON ${joinInfo.condition}`;
-      if (joinInfo.hasRevisions) {
-        targetJoin += ` AND ${joinInfo.table}._old_rev_of IS NULL AND (${joinInfo.table}._rev_deleted IS NULL OR ${joinInfo.table}._rev_deleted = false)`;
-      }
-
-      this._joins.push(targetJoin);
-    } else {
-      // Direct join
-      let joinClause = `LEFT JOIN ${joinInfo.table} ON ${joinInfo.condition}`;
-
-      // Add revision filtering for joined table if it has revision fields
-      if (joinInfo.hasRevisions) {
-        joinClause += ` AND ${joinInfo.table}._old_rev_of IS NULL AND (${joinInfo.table}._rev_deleted IS NULL OR ${joinInfo.table}._rev_deleted = false)`;
-      }
-
-      this._joins.push(joinClause);
-    }
+    const target = this._addInlineJoin(joinInfo);
+    (this._joinedTargets ??= {})[relationName] = target;
 
     // Mark this relation for result processing
     if (!this._simpleJoins) {
       this._simpleJoins = {};
     }
     this._simpleJoins[relationName] = joinInfo;
+    return target;
   }
 
   /**
@@ -818,17 +1238,22 @@ class QueryBuilder<
    * @private
    */
   _inlineJoinConflict(joinInfo: RelationJoinInfo): string | null {
-    const joined = new Set<string>([this.tableName]);
+    const joined = [this.tableName];
     for (const info of Object.values(this._simpleJoins ?? {})) {
-      joined.add(info.table);
-      if (info.joinTable) joined.add(info.joinTable);
+      joined.push(info.table);
+      if (info.joinTable) joined.push(info.joinTable);
     }
 
     for (const table of [joinInfo.table, joinInfo.joinTable]) {
-      if (!table || !joined.has(table)) continue;
-      return table === this.tableName
-        ? `it refers back to '${table}', the table being queried`
-        : `'${table}' is already joined by another relation`;
+      if (!table) continue;
+      if (this._aliases?.isGenerated(table))
+        return `'${table}' conflicts with a generated join alias`;
+      if (joined.some(reference => tableReferencesConflict(reference, table))) {
+        return tableReferencesConflict(table, this.tableName)
+          ? `it refers back to '${table}', the table being queried`
+          : `'${table}' is already joined by another relation`;
+      }
+      joined.push(table);
     }
     return null;
   }
@@ -932,6 +1357,15 @@ class QueryBuilder<
         joinTable: joinTableName,
         joinTableOn,
         condition: targetCondition,
+        targetConditionKind:
+          targetCondition ===
+          `${joinTableName}.${throughTargetKey} = ${targetTableName}.${targetColumn}`
+            ? 'equality'
+            : 'custom',
+        junctionConditionKind:
+          joinTableOn === `${this.tableName}.${sourceColumn} = ${joinTableName}.${throughSourceKey}`
+            ? 'equality'
+            : 'custom',
         sourceColumn,
         targetColumn,
         joinTableSourceColumn: throughSourceKey,
@@ -952,6 +1386,10 @@ class QueryBuilder<
       baseTable: baseTargetTable,
       hasRevisions,
       condition: directCondition,
+      targetConditionKind:
+        directCondition === `${this.tableName}.${sourceColumn} = ${targetTableName}.${targetColumn}`
+          ? 'equality'
+          : 'custom',
       sourceColumn,
       targetColumn,
       cardinality,
@@ -988,17 +1426,39 @@ class QueryBuilder<
    * @returns {Promise<Array>} Query results
    */
   async run(): Promise<TInstance[]> {
+    return (await this._runRows()).rows;
+  }
+
+  _rootTableReference(): SqlTableReference {
+    return sqlTableReference(this.tableName);
+  }
+
+  async _query<TRow extends JsonObject = JsonObject>(
+    sql: string,
+    params?: unknown[],
+    transaction: QueryExecutor | null | undefined = this._transaction
+  ) {
+    if (this._forUpdate) await assertActiveTransaction(transaction ?? undefined);
+    return this.dal.query<TRow>(sql, params, transaction);
+  }
+
+  async _runRows(extraColumns: Record<string, string> = {}) {
     try {
-      // Handle complex joins that require separate queries
-      if (this._complexJoins && Object.keys(this._complexJoins).length > 0) {
-        return await this._runWithComplexJoins();
+      const { sql, params, inlineResults } = this._buildSelectQuery(extraColumns);
+      const result = await this._query(sql, params);
+      const aliases = Object.keys(extraColumns);
+      const metadata = aliases.length
+        ? result.rows.map(row => {
+            const extra = Object.fromEntries(aliases.map(alias => [alias, row[alias]]));
+            for (const alias of aliases) delete row[alias];
+            return extra;
+          })
+        : [];
+      const rows = await this._processResults(result.rows, inlineResults);
+      for (const [name, spec] of Object.entries(this._complexJoins ?? {})) {
+        await this._processComplexJoin(rows, name, spec);
       }
-
-      const { sql, params } = this._buildSelectQuery();
-      const result = await this.dal.query(sql, params);
-
-      // Process results with simple joins
-      return await this._processResults(result.rows as Record<string, unknown>[]);
+      return { rows, metadata };
     } catch (error) {
       throw convertPostgreSQLError(error);
     }
@@ -1043,17 +1503,72 @@ class QueryBuilder<
    * @private
    */
   async _runWithComplexJoins(): Promise<TInstance[]> {
-    // First get the main results
-    const mainQuery = this._buildSelectQuery();
-    const mainResult = await this.dal.query(mainQuery.sql, mainQuery.params);
-    const mainRows = await this._processResults(mainResult.rows as Record<string, unknown>[]);
+    return (await this._runRows()).rows;
+  }
 
-    // Process each complex join
-    for (const [relationName, joinSpec] of Object.entries(this._complexJoins ?? {})) {
-      await this._processComplexJoin(mainRows, relationName, joinSpec);
+  async _runCompositeFeed(
+    cursorField: string,
+    tieBreaker: string,
+    direction: SortDirection,
+    limit: number,
+    cursor?: CompositeFeedCursor
+  ) {
+    if (cursorField === tieBreaker)
+      throw new TypeError('The tie-breaker must be a different field.');
+    if (this._offset !== null)
+      throw new TypeError('Composite cursor pagination cannot use offset().');
+    if (this._joins.length) {
+      throw new TypeError(
+        'Composite cursor pagination cannot use inline joins; use whereExists() to filter roots and batch joins to load relations.'
+      );
+    }
+    const snapshot = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+    snapshot._where = [...this._where];
+    const table = this._rootTableReference();
+    const timestamp = table.qualify(this._readableColumn(cursorField, 'chronologicalFeed'));
+    const tie = table.qualify(this._readableColumn(tieBreaker, 'chronologicalFeed'));
+    // Inspect the database type: a model's string/number declaration cannot
+    // establish whether PostgreSQL's text output preserves the cursor boundary.
+    const description = await this._query(`SELECT ${tie} FROM ${table.sql} LIMIT 0`);
+    const typeId = description.fields[0]?.dataTypeID;
+    // bool, int8, int2, int4, text, bpchar, varchar, numeric, uuid.
+    const exactTextTypes = new Set([16, 20, 21, 23, 25, 1042, 1043, 1700, 2950]);
+    if (!exactTextTypes.has(typeId)) {
+      throw new TypeError(
+        'Composite tie-breaker has an unsupported database type; use text, UUID, integer, numeric, or boolean.'
+      );
     }
 
-    return mainRows;
+    snapshot._where.push({ type: 'raw', sql: `${timestamp} IS NOT NULL AND ${tie} IS NOT NULL` });
+    if (cursor != null) {
+      if (typeof cursor.timestamp !== 'string' || typeof cursor.tieBreaker !== 'string') {
+        throw new TypeError('A composite cursor requires timestamp and tieBreaker strings.');
+      }
+      snapshot._where.push({
+        type: 'tuple',
+        columns: [timestamp, tie],
+        operator: direction === 'ASC' ? '>' : '<',
+        values: [cursor.timestamp, cursor.tieBreaker],
+      });
+    }
+    snapshot._orderBy = [`${timestamp} ${direction}`, `${tie} ${direction}`];
+    snapshot.limit(limit + 1);
+    const results = new SqlResultColumns(this.modelClass.getColumnNames(this._includeSensitive));
+    const timestampAlias = results.add(`to_json(${timestamp}) #>> '{}'`);
+    const tieAlias = results.add(`${tie}::text`);
+    const { rows, metadata } = await snapshot._runRows(results.expressions);
+    const hasMore = rows.length > limit;
+    const last = metadata[limit - 1];
+    return {
+      rows: hasMore ? rows.slice(0, limit) : rows,
+      hasMore,
+      nextCursor: hasMore
+        ? {
+            timestamp: String(last[timestampAlias]),
+            tieBreaker: String(last[tieAlias]),
+          }
+        : undefined,
+    };
   }
 
   /**
@@ -1086,22 +1601,26 @@ class QueryBuilder<
       return;
     }
 
-    const spec = recordJoinApply(joinSpec._apply);
-    const { query, params, joinSourceAlias, omitAfterQuery } = this._buildComplexJoinQuery(
-      relationName,
-      joinInfo,
-      sourceValues,
-      spec
+    const relatedModel = this._getRelatedModel(relationName, joinInfo);
+    const spec = recordJoinApply(joinSpec._apply, relatedModel?.schema);
+    // A wildcard fallback needs PostgreSQL's actual result names before metadata
+    // aliases can be reserved. Registered models normally supply these names.
+    const wildcardColumns = !relatedModel?.getSafeColumnNames().length
+      ? (await this._query(`SELECT * FROM ${joinInfo.table} LIMIT 0`)).fields.map(field =>
+          quoteIdentifier(field.name)
+        )
+      : [];
+
+    const { query, params, joinSourceAlias, joinRankAlias, omitAfterQuery } =
+      this._buildComplexJoinQuery(relationName, joinInfo, sourceValues, spec, wildcardColumns);
+
+    const relatedResult = await this._query(query, params);
+    const groupedRows = this._groupRelatedRows(
+      relatedResult.rows,
+      joinSourceAlias,
+      joinRankAlias,
+      omitAfterQuery
     );
-
-    const relatedResult = await this.dal.query(query, params);
-    let relatedRows = (relatedResult.rows || []) as Array<Record<string, unknown>>;
-
-    if (omitAfterQuery.length) {
-      relatedRows = this._applyJoinFieldOmissions(relatedRows, omitAfterQuery);
-    }
-
-    const groupedRows = this._groupRelatedRows(relatedRows, joinSourceAlias);
     this._assignJoinResults(mainRows, relationName, joinInfo, groupedRows);
   }
 
@@ -1138,19 +1657,155 @@ class QueryBuilder<
    * @private
    */
   _resolveJoinColumn(
-    relatedModel: { _getDbFieldName?: (field: string) => string } | null,
+    relatedModel: {
+      _getDbFieldName?: (field: string) => string;
+      schema?: Record<string, { isVirtual?: boolean }>;
+    } | null,
     relationName: string,
     field: string
   ): string {
-    const mapped =
-      relatedModel && typeof relatedModel._getDbFieldName === 'function'
-        ? relatedModel._getDbFieldName(field)
-        : field;
-    const column = mapped !== field ? mapped : this._normalizeColumnName(field);
-    if (typeof column !== 'string' || !SAFE_IDENTIFIER.test(column)) {
+    const mapped = relatedModel?._getDbFieldName?.(field) ?? field;
+    const schema = relatedModel?.schema;
+    const persisted = schema && Object.hasOwn(schema, field) && !schema[field].isVirtual;
+    const column = persisted || mapped !== field ? mapped : this._normalizeColumnName(field);
+    if (typeof column !== 'string' || !isConfiguredIdentifier(column)) {
       throw new Error(`Invalid field '${String(field)}' in _apply for relation '${relationName}'.`);
     }
     return column;
+  }
+
+  _batchRevisionGuards(
+    alias: string,
+    revisioned: boolean,
+    options: { includeStale?: boolean; includeDeleted?: boolean }
+  ): string[] {
+    if (!revisioned) return [];
+    const guards: string[] = [];
+    if (!options.includeStale) guards.push(`${alias}._old_rev_of IS NULL`);
+    if (!options.includeDeleted) guards.push(`${alias}._rev_deleted IS NOT TRUE`);
+    return guards;
+  }
+
+  _batchFilterSql(
+    entries: Array<{ field: string; value: unknown }>,
+    alias: string,
+    resolve: (field: string) => string,
+    params: unknown[],
+    semantics: FilterSemantics,
+    arrayColumns?: ReadonlySet<string>
+  ): string[] {
+    const getNextPlaceholder = () => `$${params.length + 1}`;
+    return entries.flatMap(({ field, value }) => {
+      if (value === undefined) return [];
+      const column = resolve(field);
+      const reference = columnReference(
+        column,
+        semantics === 'batch' ? 'configured-sql' : 'configured-identifier',
+        alias
+      );
+      if (isOperatorToken(value)) {
+        const predicate = value.build({
+          builder: this as unknown as QueryBuilder,
+          field: reference,
+          mutate: false,
+        });
+        const sql = this._renderPredicate(predicate, {
+          qualifyColumns: true,
+          defaultTable: alias,
+          getNextPlaceholder,
+          params,
+        });
+        return sql ? [sql] : [];
+      }
+      if (semantics === 'batch' && column === '_rev_deleted' && value === false) {
+        return [`${reference} IS NOT TRUE`];
+      }
+      if (value === null) return [`${reference} IS NULL`];
+      const placeholder = getNextPlaceholder();
+      params.push(value);
+      return [
+        semantics === 'batch' &&
+        Array.isArray(value) &&
+        !arrayColumns?.has(effectivePostgresIdentifier(column))
+          ? `${reference} = ANY(${placeholder})`
+          : `${reference} = ${placeholder}`,
+      ];
+    });
+  }
+
+  _correlationColumn(
+    model: NonNullable<ReturnType<QueryBuilder['_getRelatedModel']>>,
+    field: string
+  ): string {
+    if (!Object.hasOwn(model.schema, field) || model.schema[field].isVirtual) {
+      throw new TypeError(
+        `Correlation requires a persisted field on '${model.tableName}'; received '${field}'.`
+      );
+    }
+    return model._getDbFieldName(field);
+  }
+
+  _correlationExpression(
+    model: NonNullable<ReturnType<QueryBuilder['_getRelatedModel']>>,
+    alias: string,
+    field: CorrelationField<JsonObject>
+  ): string {
+    const column = (name: string) =>
+      columnReference(this._correlationColumn(model, name), 'configured-identifier', alias);
+    if (typeof field === 'string') return column(field);
+    if (!field || !Array.isArray(field.coalesce) || field.coalesce.length < 2) {
+      throw new TypeError('Correlation coalesce requires at least two field names.');
+    }
+    return `COALESCE(${field.coalesce.map(column).join(', ')})`;
+  }
+
+  _existenceSql(
+    correlation: CorrelationSpec,
+    outerModel: ReturnType<QueryBuilder['_getRelatedModel']>,
+    outerAlias: string,
+    index: number,
+    params: unknown[]
+  ): string {
+    const { model, options } = correlation;
+    const innerModel = this._getModelRegistry()?.get(resolveModelLookupName(model));
+    if (!outerModel || !innerModel)
+      throw new TypeError('Correlated queries require registered models.');
+    if (!Array.isArray(options.correlate) || options.correlate.length === 0) {
+      throw new TypeError('Correlated queries require at least one field comparison.');
+    }
+    const innerAlias = new SqlAliases([outerAlias]).allocate(`_correlated_${index}`);
+    const resolve = (field: string) => this._correlationColumn(innerModel, field);
+    const clauses = options.correlate.map(([inner, operator, outer]) => {
+      if (!correlationOperators.includes(operator))
+        throw new TypeError('Invalid correlation operator.');
+      return [
+        this._correlationExpression(innerModel, innerAlias, inner),
+        operator,
+        this._correlationExpression(outerModel, outerAlias, outer),
+      ].join(' ');
+    });
+    const revisioned = Object.hasOwn(innerModel.schema, '_revID');
+    if (!revisioned && options.revisionData)
+      throw new TypeError('revisionData() requires revision tracking.');
+    if (revisioned) {
+      if (!options.includeStale) clauses.push(`${innerAlias}._old_rev_of IS NULL`);
+      if (!options.includeDeleted) clauses.push(`${innerAlias}._rev_deleted = false`);
+    }
+    const filters = [
+      ...Object.entries(options.filterWhere ?? {}),
+      ...Object.entries(options.revisionData ?? {}),
+    ];
+    clauses.push(
+      ...this._batchFilterSql(
+        filters.map(([field, value]) => ({ field, value })),
+        innerAlias,
+        resolve,
+        params,
+        'correlated'
+      )
+    );
+    const table = sqlTableReference(innerModel.tableName);
+    return `${options.not ? 'NOT ' : ''}EXISTS (SELECT 1 FROM ${table.sql} ${innerAlias} WHERE ${clauses.join(' AND ')})`;
   }
 
   /**
@@ -1165,7 +1820,8 @@ class QueryBuilder<
     relationName: string,
     joinInfo: RelationJoinInfo,
     sourceValues: unknown[],
-    spec: JoinApplySpec | null = null
+    spec: JoinApplySpec | null = null,
+    wildcardColumns: string[] = []
   ) {
     const params: unknown[] = [sourceValues];
     const nextParam = (value: unknown) => {
@@ -1173,13 +1829,9 @@ class QueryBuilder<
       return `$${params.length}`;
     };
 
-    const targetAlias = `${relationName}_target`;
-    const throughAlias = `${relationName}_through`;
-    const joinSourceAlias = '_join_source_id';
-    const relatedModel = this._getRelatedModel(relationName, joinInfo) as {
-      _getDbFieldName?: (field: string) => string;
-      getSafeColumnNames?: () => string[];
-    } | null;
+    const targetAlias = '_join_target';
+    const throughAlias = '_join_through';
+    const relatedModel = this._getRelatedModel(relationName, joinInfo);
     const resolve = (field: string) => this._resolveJoinColumn(relatedModel, relationName, field);
 
     // Columns: the related model's safe columns minus `without`; fall back to
@@ -1194,12 +1846,13 @@ class QueryBuilder<
       const omitted = new Set((spec?.without ?? []).map(resolve));
       selectList = safeColumns
         .filter(column => !omitted.has(column))
-        .map(column => `${targetAlias}.${column}`);
+        .map(column => columnReference(column, 'configured-sql', targetAlias));
     } else {
       selectList = [`${targetAlias}.*`];
       omitAfterQuery = spec?.without ?? [];
     }
 
+    const metadata = new SqlResultColumns([...safeColumns, ...wildcardColumns]);
     const isThrough = joinInfo.type === 'through';
     const sourceExpr = isThrough
       ? `${throughAlias}.${joinInfo.joinTableSourceColumn}`
@@ -1210,24 +1863,27 @@ class QueryBuilder<
       from += ` JOIN ${joinInfo.joinTable} ${throughAlias} ON ${throughAlias}.${joinInfo.joinTableTargetColumn} = ${targetAlias}.${joinInfo.targetColumn}`;
     }
 
-    const whereClauses = [`${sourceExpr} = ANY($1)`];
-    if (joinInfo.hasRevisions) {
-      whereClauses.push(`${targetAlias}._old_rev_of IS NULL`);
+    const whereClauses = this._batchRevisionGuards(targetAlias, joinInfo.hasRevisions, spec ?? {});
+    if (spec) {
+      if (spec.revisionFilters.length && !joinInfo.hasRevisions) {
+        throw new TypeError('revisionData() requires a revisioned relation.');
+      }
+      const filters = [...spec.filters, ...spec.revisionFilters];
+      const arrayColumns = new Set<string>();
+      if (relatedModel && filters.some(({ value }) => Array.isArray(value))) {
+        for (const [field, definition] of Object.entries(relatedModel.schema)) {
+          if (definition instanceof ArrayType) {
+            arrayColumns.add(effectivePostgresIdentifier(relatedModel._getDbFieldName(field)));
+          }
+        }
+      }
       whereClauses.push(
-        `(${targetAlias}._rev_deleted IS NULL OR ${targetAlias}._rev_deleted = false)`
+        ...this._batchFilterSql(filters, targetAlias, resolve, params, 'batch', arrayColumns)
       );
-    }
-
-    for (const { field, value } of spec?.filters ?? []) {
-      const column = `${targetAlias}.${resolve(field)}`;
-      if (resolve(field) === '_rev_deleted' && value === false) {
-        whereClauses.push(`(${column} IS NULL OR ${column} = false)`);
-      } else if (value === null) {
-        whereClauses.push(`${column} IS NULL`);
-      } else if (Array.isArray(value)) {
-        whereClauses.push(`${column} = ANY(${nextParam(value)})`);
-      } else {
-        whereClauses.push(`${column} = ${nextParam(value)}`);
+      for (const [index, correlation] of spec.correlations.entries()) {
+        whereClauses.push(
+          this._existenceSql(correlation, relatedModel, targetAlias, index, params)
+        );
       }
     }
 
@@ -1235,24 +1891,44 @@ class QueryBuilder<
       .map(({ field, direction }) => `${targetAlias}.${resolve(field)} ${direction}`)
       .join(', ');
 
-    const columns = [...selectList, `${sourceExpr} AS ${joinSourceAlias}`];
-    const where = ` WHERE ${whereClauses.join(' AND ')}`;
+    const joinSourceAlias = metadata.add(sourceExpr);
+    let joinRankAlias: string | undefined;
+    const columns = [...selectList, ...metadata.sql];
+    const order = orderSql ? ` ORDER BY ${orderSql}` : '';
+    const where = (sourceFilter: string) =>
+      ` WHERE ${[sourceFilter, ...whereClauses].join(' AND ')}`;
     let query: string;
 
-    if (spec?.limit !== null && spec?.limit !== undefined) {
-      // Limit per parent: rank each parent's related rows, keep the first n
-      const rank = `ROW_NUMBER() OVER (PARTITION BY ${sourceExpr}${orderSql ? ` ORDER BY ${orderSql}` : ''}) AS ${JOIN_RANK_ALIAS}`;
+    if (spec?.limit != null && spec.limitStrategy === 'lateral') {
+      // The empty array supplies the source column's PostgreSQL type without reading any rows.
+      const sources = `unnest(COALESCE($1, ARRAY(SELECT ${sourceExpr} ${from} WHERE FALSE)))`;
+      joinRankAlias = metadata.add(`ROW_NUMBER() OVER (${order.trimStart()})`);
+      const rank = `${metadata.expressions[joinRankAlias]} AS ${quoteIdentifier(joinRankAlias)}`;
       query =
-        `SELECT * FROM (SELECT ${[...columns, rank].join(', ')} ${from}${where}) AS _join_ranked ` +
-        `WHERE ${JOIN_RANK_ALIAS} <= ${nextParam(spec.limit)} ORDER BY ${JOIN_RANK_ALIAS}`;
+        `SELECT _batch.* FROM ${sources} WITH ORDINALITY AS _parents(source, ordinal) ` +
+        `CROSS JOIN LATERAL (SELECT ${[...columns, rank].join(', ')} ${from}` +
+        `${where(`${sourceExpr} = _parents.source`)}${order} LIMIT ${nextParam(spec.limit)}) AS _batch ` +
+        `ORDER BY _parents.ordinal, _batch.${joinRankAlias}`;
+    } else if (spec?.limit != null) {
+      joinRankAlias = metadata.add(`ROW_NUMBER() OVER (PARTITION BY ${sourceExpr}${order})`);
+      const rank = `${metadata.expressions[joinRankAlias]} AS ${quoteIdentifier(joinRankAlias)}`;
+      query =
+        `SELECT * FROM (SELECT ${[...columns, rank].join(', ')} ${from}` +
+        `${where(`${sourceExpr} = ANY($1)`)}) AS _join_ranked ` +
+        `WHERE ${joinRankAlias} <= ${nextParam(spec.limit)} ORDER BY ${joinRankAlias}`;
     } else {
-      query = `SELECT ${columns.join(', ')} ${from}${where}${orderSql ? ` ORDER BY ${orderSql}` : ''}`;
+      query = `SELECT ${columns.join(', ')} ${from}${where(`${sourceExpr} = ANY($1)`)}${order}`;
     }
 
-    return { query, params, joinSourceAlias, omitAfterQuery };
+    return { query, params, joinSourceAlias, joinRankAlias, omitAfterQuery };
   }
 
-  _groupRelatedRows(rows: Array<Record<string, unknown>>, joinSourceAlias = '_join_source_id') {
+  _groupRelatedRows(
+    rows: Array<Record<string, unknown>>,
+    joinSourceAlias: string,
+    joinRankAlias?: string,
+    omitFields: readonly string[] = []
+  ) {
     const grouped = new Map<unknown, Record<string, unknown>[]>();
     if (!Array.isArray(rows)) {
       return grouped;
@@ -1274,7 +1950,10 @@ class QueryBuilder<
 
       const cloned = { ...row };
       delete cloned[joinSourceAlias];
-      delete cloned[JOIN_RANK_ALIAS];
+      if (joinRankAlias) delete cloned[joinRankAlias];
+      for (const field of omitFields) {
+        if (field) delete cloned[field];
+      }
 
       const existing = grouped.get(key) || [];
       existing.push(cloned);
@@ -1336,25 +2015,6 @@ class QueryBuilder<
     }
 
     return row[column];
-  }
-
-  _applyJoinFieldOmissions(rows, fields) {
-    if (!Array.isArray(rows) || !Array.isArray(fields) || fields.length === 0) {
-      return rows;
-    }
-
-    return rows.map(row => {
-      if (!row || typeof row !== 'object') {
-        return row;
-      }
-
-      const cloned = { ...row };
-      for (const field of fields) {
-        if (!field) continue;
-        delete cloned[field];
-      }
-      return cloned;
-    });
   }
 
   _normalizeColumnName(field) {
@@ -1433,64 +2093,28 @@ class QueryBuilder<
    * @returns {Promise<Array>} Processed model instances
    * @private
    */
-  async _processResults(rows: Array<Record<string, unknown>>): Promise<TInstance[]> {
+  async _processResults(
+    rows: Array<Record<string, unknown>>,
+    inlineResults?: {
+      columns: SqlResultColumns;
+      relations: Array<{ name: string; present: string; read: (row: JsonObject) => JsonObject }>;
+    }
+  ): Promise<TInstance[]> {
     const BaseModel = this.modelClass as QueryModel<TData, TVirtual, TInstance, TRelations> &
       typeof Model;
-
-    if (!this._simpleJoins || Object.keys(this._simpleJoins).length === 0) {
-      // No joins, just create model instances
-      return rows.map(row => this._instantiateRelated(BaseModel, row)) as TInstance[];
-    }
-
-    // Process rows with joined data
-    const processedRows: TInstance[] = [];
-    for (const row of rows) {
-      const mainData: Record<string, unknown> = {};
-      const joinedData: Record<string, Record<string, unknown>> = {};
-
-      // Separate main data from joined data: only joined columns carry the
-      // separator in their alias ("relation.column")
-      for (const [key, value] of Object.entries(row)) {
-        const separatorIndex = key.indexOf(JOIN_ALIAS_SEPARATOR);
-        const relationName = separatorIndex > 0 ? key.slice(0, separatorIndex) : null;
-        if (relationName && Object.hasOwn(this._simpleJoins, relationName)) {
-          if (!joinedData[relationName]) {
-            joinedData[relationName] = {};
-          }
-          joinedData[relationName][key.slice(separatorIndex + 1)] = value;
-        } else {
-          mainData[key] = value;
-        }
+    return rows.map(row => {
+      const main = { ...row };
+      for (const alias of Object.keys(inlineResults?.columns.expressions ?? {})) delete main[alias];
+      const instance = this._instantiateRelated(BaseModel, main) as TInstance;
+      for (const relation of inlineResults?.relations ?? []) {
+        const model = this._getRelatedModel(relation.name, this._simpleJoins?.[relation.name]);
+        (instance as Record<string, unknown>)[relation.name] =
+          row[relation.present] === true
+            ? this._instantiateRelated(model, relation.read(row))
+            : null;
       }
-
-      // Create main model instance
-      const instance = this._instantiateRelated(BaseModel, mainData) as TInstance;
-
-      // Attach joined data
-      for (const [relationName, data] of Object.entries(joinedData)) {
-        // When a LEFT JOIN finds no matching row, all joined columns are NULL
-        // Only create a model instance if at least one field has a non-null value
-        const hasMatchingRow =
-          data && typeof data === 'object' && Object.keys(data).some(key => data[key] !== null);
-
-        if (hasMatchingRow) {
-          // Create model instance for joined data
-          const joinInfo = this._simpleJoins ? this._simpleJoins[relationName] : null;
-          const RelatedModel = this._getRelatedModel(relationName, joinInfo);
-          (instance as Record<string, unknown>)[relationName] = this._instantiateRelated(
-            RelatedModel,
-            data
-          );
-        } else {
-          // No matching row found in join
-          (instance as Record<string, unknown>)[relationName] = null;
-        }
-      }
-
-      processedRows.push(instance);
-    }
-
-    return processedRows;
+      return instance;
+    });
   }
 
   /**
@@ -1508,9 +2132,10 @@ class QueryBuilder<
    * @returns {Promise<number>} Result count
    */
   async count(): Promise<number> {
+    if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       const { sql, params } = this._buildCountQuery();
-      const result = await this.dal.query(sql, params);
+      const result = await this._query(sql, params);
 
       const [row] = result.rows as Array<{ count?: string | number }>;
       return Number.parseInt(String(row?.count ?? '0'), 10);
@@ -1537,13 +2162,14 @@ class QueryBuilder<
    * @returns Numeric aggregate result or `null` when no rows match.
    */
   async _aggregateFunction(func: 'AVG' | 'SUM' | 'MIN' | 'MAX', field: string) {
+    if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       const column =
         typeof field === 'string' && (field.includes('.') || field.includes('('))
           ? field
           : `${this.tableName}.${field}`;
       const { sql, params } = this._buildAggregateQuery(func, column);
-      const result = await this.dal.query(sql, params);
+      const result = await this._query(sql, params);
       const value = result.rows[0]?.value;
       if (value === null || value === undefined) {
         return null;
@@ -1576,9 +2202,13 @@ class QueryBuilder<
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options: { aggregateField?: string } = {}
   ): Promise<Map<string, number>> {
+    if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       if (this._groupBy.length === 0) {
         throw new Error('aggregateGrouped requires groupBy() to be called first');
+      }
+      if (this._groupBy.length > 1) {
+        throw new Error('aggregateGrouped requires exactly one grouping column');
       }
 
       let aggregateColumn = '*';
@@ -1598,7 +2228,7 @@ class QueryBuilder<
         func === 'COUNT' ? `COUNT(${aggregateColumn})` : `${func}(${aggregateColumn})`;
 
       const { sql, params } = this._buildGroupedAggregateQuery(aggregateExpr);
-      const result = await this.dal.query(sql, params);
+      const result = await this._query(sql, params);
 
       const resultMap = new Map<string, number>();
       for (const row of result.rows as Array<{
@@ -1632,9 +2262,11 @@ class QueryBuilder<
    * @returns Number of rows deleted
    */
   async delete(options: DeleteOptions = {}): Promise<number> {
+    const transaction = options.transaction ?? this._transaction;
+    assertTransactionClient(transaction);
     const { sql, params } = this._buildDeleteQuery(options);
     try {
-      const result = await this.dal.query(sql, params);
+      const result = await this._query(sql, params, transaction);
       return typeof result.rowCount === 'number' ? result.rowCount : 0;
     } catch (error) {
       throw convertPostgreSQLError(error);
@@ -1652,6 +2284,8 @@ class QueryBuilder<
    * @returns Number of rows deleted
    */
   async deleteById(id: string, options: DeleteOptions = {}): Promise<number> {
+    const transaction = options.transaction ?? this._transaction;
+    assertTransactionClient(transaction);
     const hasRevisions = this._hasRevisionFields();
     if (hasRevisions) {
       this._assertPurgeAllowed(options, 'deleteById');
@@ -1662,7 +2296,7 @@ class QueryBuilder<
       : `DELETE FROM ${this.tableName} WHERE id = $1`;
 
     try {
-      const result = await this.dal.query(query, [id]);
+      const result = await this._query(query, [id], transaction);
       return typeof result.rowCount === 'number' ? result.rowCount : 0;
     } catch (error) {
       throw convertPostgreSQLError(error);
@@ -1795,7 +2429,7 @@ class QueryBuilder<
       if (typeof options.valueTransform === 'function') {
         predicate.valueTransform = options.valueTransform;
       } else if (options.cast) {
-        predicate.valueTransform = placeholder => `${placeholder}::${options.cast}`;
+        predicate.valueTransform = placeholder => renderParameterCast(placeholder, options.cast);
       } else {
         predicate.valueTransform = placeholder => placeholder;
       }
@@ -1858,12 +2492,11 @@ class QueryBuilder<
     }
 
     const params: unknown[] = [];
-    let nextIndex = 1;
 
     const context = {
       qualifyColumns,
       defaultTable: this.tableName,
-      getNextPlaceholder: () => `$${nextIndex++}`,
+      getNextPlaceholder: () => `$${params.length + 1}`,
       params,
     };
 
@@ -1876,7 +2509,7 @@ class QueryBuilder<
     }
 
     this._params = params;
-    this._paramIndex = nextIndex;
+    this._paramIndex = params.length + 1;
 
     return {
       sql: fragments.join(' AND '),
@@ -1902,6 +2535,21 @@ class QueryBuilder<
         return '';
       }
       return `(${inner.join(` ${conjunction} `)})`;
+    }
+
+    if (predicate.type === 'tuple') {
+      const placeholders = predicate.values.map(value => {
+        const placeholder = context.getNextPlaceholder();
+        context.params.push(value);
+        return placeholder;
+      });
+      return `(${predicate.columns.join(', ')}) ${predicate.operator} (${placeholders.join(', ')})`;
+    }
+
+    if (predicate.type === 'exists') {
+      const outerModel = this._getModelRegistry()?.get(this.tableName) ?? null;
+      const outer = this._rootTableReference().sql;
+      return this._existenceSql(predicate.correlation, outerModel, outer, 0, context.params);
     }
 
     if (predicate.type === 'raw' && predicate.sql) {
@@ -1951,7 +2599,7 @@ class QueryBuilder<
     }
 
     if (predicate.table) {
-      return `${predicate.table}.${column}`;
+      return columnReference(column, 'configured-sql', predicate.table);
     }
 
     if (!context.qualifyColumns) {
@@ -1962,7 +2610,7 @@ class QueryBuilder<
       return column;
     }
 
-    return `${context.defaultTable}.${column}`;
+    return columnReference(column, 'configured-sql', context.defaultTable);
   }
 
   _isRevisionFilterPredicate(predicate) {
@@ -1982,42 +2630,50 @@ class QueryBuilder<
    * @returns {{ sql: string, params: Array }} SQL query and parameters
    * @private
    */
-  _buildSelectQuery() {
+  _buildSelectQuery(extraColumns: Record<string, string> = {}) {
+    const rootTable = this._rootTableReference();
     let selectClause = this._select.join(', ');
+    let inlineResults:
+      | {
+          columns: SqlResultColumns;
+          relations: Array<{
+            name: string;
+            present: string;
+            read: (row: JsonObject) => JsonObject;
+          }>;
+        }
+      | undefined;
 
     // Replace SELECT * with explicit column list to exclude sensitive fields
     // (e.g., passwords). For models without sensitive fields, getColumnNames()
     // returns all columns, equivalent to SELECT *.
     if (this._select.includes('*')) {
       const columns = this.modelClass.getColumnNames(this._includeSensitive);
-      const mainTableColumns = columns.map(col => `${this.tableName}.${col}`);
+      const mainTableColumns = columns.map(col =>
+        columnReference(col, 'configured-sql', rootTable.sql)
+      );
 
       if (this._joins.length > 0) {
         selectClause = mainTableColumns.join(', ');
 
         // Add columns from simple joins with prefixed aliases
         if (this._simpleJoins) {
-          const joinSelects: string[] = [];
-          for (const [relationName, joinInfo] of Object.entries(this._simpleJoins)) {
-            if (joinInfo && joinInfo.table) {
-              // Get the related model to get safe (non-sensitive) column names
-              const RelatedModel = this._getRelatedModel(relationName, joinInfo);
-              if (!RelatedModel) {
-                throw new Error(`Related model not found for relation '${relationName}'.`);
-              }
-              const safeColumns = RelatedModel.getSafeColumnNames();
-
-              // Select each safe column with a prefixed alias (e.g., creator_id, creator_display_name)
-              for (const col of safeColumns) {
-                joinSelects.push(
-                  `${joinInfo.table}.${col} AS "${relationName}${JOIN_ALIAS_SEPARATOR}${col}"`
-                );
-              }
-            }
+          const results = new SqlResultColumns([...columns, ...Object.keys(extraColumns)]);
+          inlineResults = { columns: results, relations: [] };
+          for (const [name, join] of Object.entries(this._simpleJoins)) {
+            const model = this._getRelatedModel(name, join);
+            if (!model) throw new Error(`Related model not found for relation '${name}'.`);
+            const safe = model.getSafeColumnNames();
+            // Model constructors consume configured storage keys; PostgreSQL
+            // result-name folding applies only to SQL references, not these keys.
+            const target = this._joinedTargets![name];
+            const read = results.select(safe, column =>
+              columnReference(column, 'configured-sql', target.reference)
+            );
+            const present = results.add(target.present);
+            inlineResults.relations.push({ name, read, present });
           }
-          if (joinSelects.length > 0) {
-            selectClause += ', ' + joinSelects.join(', ');
-          }
+          if (results.sql.length) selectClause += ', ' + results.sql.join(', ');
         }
       } else {
         // No joins, just list the columns
@@ -2025,7 +2681,10 @@ class QueryBuilder<
       }
     }
 
-    let query = `SELECT ${selectClause} FROM ${this.tableName}`;
+    const extras = Object.entries(extraColumns).map(
+      ([alias, expression]) => `${expression} AS ${quoteIdentifier(alias)}`
+    );
+    let query = `SELECT ${[selectClause, ...extras].join(', ')} FROM ${rootTable.sql}`;
 
     if (this._joins.length > 0) {
       query += ' ' + this._joins.join(' ');
@@ -2037,13 +2696,7 @@ class QueryBuilder<
     }
 
     if (this._orderBy.length > 0) {
-      const qualifiedOrderBy = this._orderBy.map(orderClause => {
-        if (orderClause.includes('.') || orderClause.includes('(')) {
-          return orderClause;
-        }
-        return orderClause.replace(/^(\w+)/, `${this.tableName}.$1`);
-      });
-      query += ' ORDER BY ' + qualifiedOrderBy.join(', ');
+      query += ' ORDER BY ' + this._orderBy.join(', ');
     }
 
     // LIMIT/OFFSET are bound as parameters rather than interpolated.
@@ -2058,7 +2711,13 @@ class QueryBuilder<
       query += ` OFFSET $${params.length}`;
     }
 
-    return { sql: query, params };
+    if (this._forUpdate) {
+      if (!this._transaction) throw new TypeError('forUpdate() requires a transaction client.');
+      const relation = quoteIdentifier(effectivePostgresIdentifier(this.tableName));
+      query += ` FOR UPDATE OF ${relation}`;
+    }
+
+    return { sql: query, params, inlineResults };
   }
 
   /**
@@ -2153,6 +2812,59 @@ class QueryBuilder<
     return { sql: `DELETE FROM ${this.tableName} WHERE ${where.sql}`, params: where.params };
   }
 
+  async updateMatching(
+    data: Partial<TData>,
+    options: FilteredUpdateOptions<string> = {}
+  ): Promise<FilteredUpdateResult<Record<string, unknown>>> {
+    if (this._hasRevisionFields()) {
+      throw new Error('Filtered updates are not supported for revisioned models.');
+    }
+    if (
+      this._joins.length ||
+      Object.keys(this._complexJoins ?? {}).length ||
+      this._orderBy.length ||
+      this._groupBy.length ||
+      this._limit !== null ||
+      this._offset !== null ||
+      this._forUpdate
+    ) {
+      throw new Error('Filtered updates require an unpaginated root query without joins or locks.');
+    }
+    const where = this._buildWhereClause();
+    if (!where.sql) throw new Error('Filtered updates require an explicit WHERE predicate.');
+    const entries = Object.entries(data);
+    if (!entries.length) throw new TypeError('Filtered updates require at least one assignment.');
+    const transaction = options.transaction ?? this._transaction;
+    assertTransactionClient(transaction);
+    const params = [...where.params];
+    const assignments = entries.map(([field, value]) => {
+      const { definition, column } = this._persistedField(field, 'update');
+      if (definition.isSensitive && !options.updateSensitive?.includes(field)) {
+        throw new TypeError(`Updating sensitive field '${field}' requires updateSensitive.`);
+      }
+      if (value === undefined) throw new TypeError(`Assignment for '${field}' must be defined.`);
+      params.push(definition.validate(value, field));
+      return `${columnReference(column, 'configured-identifier')} = $${params.length}`;
+    });
+    const results = new SqlResultColumns();
+    const read = results.select(options.returning ?? [], field =>
+      this._readableColumn(field, 'returning')
+    );
+    const returning = results.sql;
+    const sql =
+      `UPDATE ${this.tableName} SET ${assignments.join(', ')} WHERE ${where.sql}` +
+      (returning.length ? ` RETURNING ${returning.join(', ')}` : '');
+    try {
+      const result = await this._query(sql, params, transaction);
+      return {
+        rowCount: result.rowCount ?? 0,
+        rows: result.rows.map(row => Object.freeze(read(row))),
+      };
+    } catch (error) {
+      throw convertPostgreSQLError(error);
+    }
+  }
+
   /**
    * Atomically increment a numeric column on rows matching the current predicate.
    *
@@ -2224,7 +2936,8 @@ class QueryBuilder<
     const amountPlaceholder = `$${params.length + 1}`;
     params.push(amount);
 
-    let query = `UPDATE ${this.tableName} SET ${dbField} = ${dbField} + ${amountPlaceholder} WHERE ${where.sql}`;
+    const counter = columnReference(dbField, 'configured-sql');
+    let query = `UPDATE ${this.tableName} SET ${counter} = ${counter} + ${amountPlaceholder} WHERE ${where.sql}`;
 
     const returningColumns = Array.isArray(options.returning) ? options.returning : [];
     if (returningColumns.length > 0) {
@@ -2242,7 +2955,7 @@ class QueryBuilder<
       query += ` RETURNING ${resolvedColumns.join(', ')}`;
     }
 
-    const result = await this.dal.query<TRow>(query, params);
+    const result = await this._query<TRow>(query, params);
     const rows =
       returningColumns.length > 0
         ? result.rows.map(row => remapRowToCamelCase<TRow>(row, fieldMappings))

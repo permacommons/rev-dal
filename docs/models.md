@@ -256,6 +256,25 @@ const userStaticMethods = defineStaticMethods(userManifest, {
 export default defineModel(userManifest, { staticMethods: userStaticMethods });
 ```
 
+### Column reference conventions
+
+Query operations interpret mapped column names using PostgreSQL identifier
+rules: unquoted `LegacyCode` refers to `legacycode`, while `"LegacyCode"`
+refers to the exact mixed-case identifier. Ordinary reads, projections, batch
+filters, correlated predicates, counters, filtered updates, and instance saves
+use this convention. When a batch filter names a declared field that has no
+mapping, the field name itself is the SQL column name. On UTF-8 databases, folding changes
+ASCII `A`–`Z` only:
+unquoted `ÄCode` refers to `Äcode`. Projection results use the requested model
+property names. Inline joined models decode to their configured storage keys so
+public accessors retain mapped values, independent of SQL result-name folding.
+
+For compatibility, `upsert()` and `insertIfAbsent()` treat mapped names as exact
+database identifiers and quote them as literal names. A mapping of `LegacyCode`
+therefore targets `"LegacyCode"` in those APIs. Use lowercase snake_case mappings
+for models shared across all query and conflict-write operations. Defining a
+mapping never renames or migrates a database column.
+
 ### Atomic upsert
 
 Non-revisioned models expose `upsert(data, options)` to insert or update a row
@@ -285,6 +304,15 @@ requires listing it in `updateSensitive`; sensitive fields are omitted from the
 returned instance unless listed in `includeSensitive`. Revisioned models reject
 upsert to preserve revision history. `save()` keeps its existing behavior.
 
+### Insert if absent
+
+On non-revisioned models, `insertIfAbsent(data, { conflictFields, transaction })`
+inserts a row and returns `true`. If a row conflicts on the specified unique
+key, the method returns `false` and leaves that row intact. Use persisted schema
+field names for the conflict target, including every field of a composite key.
+Conflict values must be non-null. Defaults and validation apply, and
+`transaction` is optional.
+
 ### Type Inference
 
 Manifests drive all type inference. With TypeScript's `strictNullChecks` enabled,
@@ -309,7 +337,11 @@ The following helpers derive model types from manifests:
   - `StaticMethodsFrom`/`InstanceMethodsFrom` map plain method signatures to manifest-aware `this` types so authors don't need
     to annotate every method with `this: ModelType` or `this: InstanceType`. The generics are ordered as manifest, method map,
     then relation fields (plus instance methods for static methods) to match the call graph.
-- Static/instance methods declared via `defineStaticMethods`/`defineInstanceMethods` receive correctly typed `this` via contextual `ThisType`
+- Enable TypeScript's `noImplicitThis` (also enabled by `strict`) and use
+  `defineStaticMethods(manifest, methods)` or `defineInstanceMethods(manifest, methods)`
+  to infer `this` from the concrete manifest. For inline methods on an object
+  declared with `satisfies ModelManifest`, use an explicit `this` parameter or
+  move the methods into these helpers.
 
 Example using `ManifestBundle` to keep manifests terse:
 

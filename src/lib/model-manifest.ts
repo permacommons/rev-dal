@@ -6,6 +6,7 @@ import type {
   ModelConstructor,
   ModelInstance,
   ModelViewDefinition,
+  SelectableModelData,
   VersionedModelConstructor,
   VersionedModelInstance,
 } from './model-types.js';
@@ -98,6 +99,67 @@ type InferRelationNames<Manifest extends ModelManifest> =
       : never
     : never;
 
+type RelationOption<Relation, Key extends PropertyKey> = Key extends keyof Relation
+  ? Relation[Key]
+  : undefined;
+
+type SourceWithFallback<Source, Fallback extends string> = Source extends string
+  ? Source extends ''
+    ? Fallback
+    : Source
+  : Fallback;
+
+// Keep every possible result of the runtime's ordered source lookup.
+type RelationSource<Relation> = SourceWithFallback<
+  RelationOption<Relation, 'sourceColumn'>,
+  SourceWithFallback<
+    RelationOption<Relation, 'sourceKey'>,
+    SourceWithFallback<RelationOption<Relation, 'sourceField'>, 'id'>
+  >
+>;
+
+type MappedRelationSource<Source extends string, Mapping> = Mapping extends object
+  ? Source extends keyof Mapping
+    ? SourceWithFallback<Mapping[Source], Source>
+    : Source
+  : Source;
+
+type IsToOne<Manifest, Relation, Cardinality = RelationOption<Relation, 'cardinality'>> = [
+  Cardinality,
+] extends ['one']
+  ? true
+  : [Cardinality] extends ['one' | undefined]
+    ? [RelationOption<Relation, 'through'>] extends [undefined]
+      ? 'id' extends MappedRelationSource<
+          RelationSource<Relation>,
+          RelationOption<Manifest, 'camelToSnake'>
+        >
+        ? false
+        : true
+      : false
+    : false;
+
+type InferToOneData<Manifest extends ModelManifest> = {
+  [Relation in NonNullable<Manifest['relations']>[number] as Relation extends {
+    name: infer Name extends string;
+  }
+    ? IsToOne<Manifest, Relation> extends true
+      ? Name
+      : never
+    : never]: Relation extends { target: () => infer Target }
+    ? SelectableModelData<Target>
+    : JsonObject;
+};
+
+type InferBatchData<Manifest extends ModelManifest> = {
+  [Relation in NonNullable<Manifest['relations']>[number] as Relation extends {
+    name: infer Name extends string;
+    target: () => unknown;
+  }
+    ? Name
+    : never]: Relation extends { target: () => infer Target } ? SelectableModelData<Target> : never;
+};
+
 /**
  * Infer persisted data fields from the schema definition.
  */
@@ -158,7 +220,9 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       ManifestVirtualFields<Manifest>,
       VersionedModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
         ExtractInstanceMethods<Manifest>,
-      InferRelationNames<Manifest>
+      InferRelationNames<Manifest>,
+      InferToOneData<Manifest>,
+      InferBatchData<Manifest>
     > &
       ExtractStaticMethods<Manifest> &
       CreateFromRowStatic<Manifest>
@@ -167,7 +231,9 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       ManifestVirtualFields<Manifest>,
       ModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
         ExtractInstanceMethods<Manifest>,
-      InferRelationNames<Manifest>
+      InferRelationNames<Manifest>,
+      InferToOneData<Manifest>,
+      InferBatchData<Manifest>
     > &
       ExtractStaticMethods<Manifest> &
       CreateFromRowStatic<Manifest>;

@@ -27,6 +27,29 @@ const userManifest = {
     email: types.string().max(255),
   },
   camelToSnake: { displayName: 'display_name' },
+  relations: [
+    {
+      name: 'transaction',
+      targetTable: 'gm_users',
+      sourceKey: 'id',
+      targetKey: 'id',
+      cardinality: 'one',
+    },
+    {
+      name: 'forUpdate',
+      targetTable: 'gm_users',
+      sourceKey: 'id',
+      targetKey: 'id',
+      cardinality: 'one',
+    },
+    {
+      name: 'readOptions',
+      targetTable: 'gm_users',
+      sourceKey: 'id',
+      targetKey: 'id',
+      cardinality: 'one',
+    },
+  ],
 } as const satisfies ModelManifest;
 
 const pageManifest = {
@@ -192,6 +215,26 @@ test('interleaved writes and reads stay on their own DAL', async () => {
 
   // The global handle still follows the resolver (DAL A).
   assert.equal((await User.filterWhere({}).run()).length, 2);
+});
+
+test('get preserves relation names that overlap read option names', async () => {
+  const UserA = a.dal.getModel(userManifest);
+  const ada = await UserA.create({ displayName: 'Ada' });
+  const byTransactionName = await UserA.get(ada.id, { transaction: true });
+  const byForUpdateName = await UserA.get(ada.id, { forUpdate: true });
+  const byReadOptionsName = await UserA.get(ada.id, { readOptions: true });
+  const byTransactionObject = await UserA.get(ada.id, { transaction: {} });
+  const byForUpdateObject = await UserA.get(ada.id, { forUpdate: {} });
+  const withIndependentReadOptions = await a.dal.transaction(transaction =>
+    UserA.get(ada.id, { transaction: true, forUpdate: true }, { transaction, forUpdate: true })
+  );
+  assert.equal(byTransactionName.transaction?.id, ada.id);
+  assert.equal(byForUpdateName.forUpdate?.id, ada.id);
+  assert.equal(byReadOptionsName.readOptions?.id, ada.id);
+  assert.equal(byTransactionObject.transaction?.id, ada.id);
+  assert.equal(byForUpdateObject.forUpdate?.id, ada.id);
+  assert.equal(withIndependentReadOptions.transaction?.id, ada.id);
+  assert.equal(withIndependentReadOptions.forUpdate?.id, ada.id);
 });
 
 test('custom methods registered with defineModel() run against the resolved DAL', async () => {

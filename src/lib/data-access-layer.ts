@@ -5,9 +5,8 @@ import { Pool } from 'pg';
 import mlString from './ml-string.js';
 import type { ModelSchema } from './model.js';
 import Model from './model.js';
-import { getModelHandleTableName } from './model-handle.js';
 import type { InferConstructor, ModelManifest } from './model-manifest.js';
-import ModelRegistry, { getRegisteredModelKey } from './model-registry.js';
+import ModelRegistry, { resolveModelLookupName } from './model-registry.js';
 import type {
   DataAccessLayer as DataAccessLayerContract,
   JsonObject,
@@ -19,37 +18,6 @@ import { debug } from './runtime.js';
 import types from './type.js';
 
 type PoolLike = Pool | PoolClient;
-
-/**
- * Turn a `getModel()` argument into a registry lookup key. Handles are
- * checked first so their proxies' resolver-backed traps are never triggered.
- */
-function resolveModelLookupName(value: unknown): string {
-  if (typeof value === 'string') {
-    return value;
-  }
-
-  const handleTableName = getModelHandleTableName(value);
-  if (handleTableName !== undefined) {
-    return handleTableName;
-  }
-
-  const registryKey = getRegisteredModelKey(value);
-  if (registryKey !== undefined) {
-    return registryKey;
-  }
-
-  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    const { tableName } = value as { tableName?: unknown };
-    if (typeof tableName === 'string' && tableName.length > 0) {
-      return tableName;
-    }
-  }
-
-  throw new TypeError(
-    'getModel() expects a model name, a defineModel()/referenceModel() handle, a registered model constructor, or a model manifest with a non-empty tableName.'
-  );
-}
 
 type DataAccessLayerConfig = (PoolConfig & JsonObject) & Partial<PostgresConfig>;
 

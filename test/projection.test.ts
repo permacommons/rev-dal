@@ -32,7 +32,10 @@ test('projection selects only requested mapped fields with revision guards and p
   const date = new Date();
   qb.dal.query = async (sql = '', params = []) => {
     calls.push({ sql, params });
-    return createQueryResult([{ _revID: 'rev', bodyEditCounts: { en: 2 }, extra: date }]) as never;
+    const aliases = [...sql.matchAll(/\bAS "([^"]+)"/g)].map(match => match[1]);
+    return createQueryResult([
+      { [aliases[0]!]: 'rev', [aliases[1]!]: { en: 2 }, extra: date },
+    ]) as never;
   };
   const rows = await builder.select('_revID', 'bodyEditCounts');
   assert.deepEqual(rows, [{ _revID: 'rev', bodyEditCounts: { en: 2 } }]);
@@ -41,7 +44,7 @@ test('projection selects only requested mapped fields with revision guards and p
   assert.equal(rows[0]?.save, undefined);
   assert.match(
     calls[0]!.sql,
-    /^SELECT "app"\."pages"\."_rev_id" AS "_revID", "app"\."pages"\."body_edit_counts" AS "bodyEditCounts" FROM/
+    /^SELECT app\.pages\."_rev_id" AS "[^"]+", app\.pages\."body_edit_counts" AS "[^"]+" FROM app\.pages\b/
   );
   assert.doesNotMatch(calls[0]!.sql, /\.body\b/);
   assert.match(calls[0]!.sql, /_old_rev_of IS NULL/);
@@ -84,7 +87,7 @@ test('projection validates fields and preserves sensitive opt-in', async () => {
   await builder.includeSensitive('password').select('id');
   assert.doesNotMatch(calls[0]!.sql, /password/);
   await builder.select('password');
-  assert.match(calls[1]!.sql, /AS "password"/);
+  assert.match(calls[1]!.sql, /\."password" AS /);
   assert.deepEqual(qb._select, ['*']);
 });
 

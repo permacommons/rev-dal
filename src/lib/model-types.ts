@@ -1,7 +1,7 @@
 import type { Pool, PoolClient, QueryResult } from 'pg';
 import type { ModelSchemaField } from './model.js';
 import type { InferConstructor, ModelManifest } from './model-manifest.js';
-import type { JoinOptions } from './query-builder.js';
+import type { JoinApplyBuilder, JoinOptions, ModelCorrelationOptions } from './query-builder.js';
 
 export type JsonValue = unknown;
 
@@ -48,6 +48,20 @@ export interface ChronologicalFeedOptions<
   limit?: number;
 }
 
+export interface CompositeFeedCursor {
+  timestamp: string;
+  tieBreaker: string;
+}
+
+export type CompositeFeedOptions<
+  TData extends JsonObject,
+  K extends Extract<DateKeys<TData>, string>,
+> = Omit<ChronologicalFeedOptions<TData, K>, 'cursor'> & {
+  /** Persisted field whose value uniquely identifies a matching row. */
+  tieBreaker: Extract<keyof TData, string>;
+  cursor?: CompositeFeedCursor;
+};
+
 type OperatorResultForKey<TOps, K extends PropertyKey> = {
   [P in keyof TOps]: TOps[P] extends (
     ...args: unknown[]
@@ -72,8 +86,11 @@ export interface SaveOptions extends TransactionOptions {
   updateSensitive?: string[];
 }
 
-export interface UpsertOptions<TData extends JsonObject> extends TransactionOptions {
+export interface InsertIfAbsentOptions<TData extends JsonObject> extends TransactionOptions {
   conflictFields: readonly (keyof TData & string)[];
+}
+
+export interface UpsertOptions<TData extends JsonObject> extends InsertIfAbsentOptions<TData> {
   updateFields: readonly (keyof TData & string)[];
   /** Sensitive schema fields explicitly allowed in the conflict update. */
   updateSensitive?: readonly (keyof TData & string)[];
@@ -91,6 +108,17 @@ export interface DeleteOptions extends TransactionOptions {
   purge?: boolean;
 }
 
+export interface FilteredUpdateOptions<Field extends string, DataField extends string = Field>
+  extends TransactionOptions {
+  returning?: readonly Field[];
+  updateSensitive?: readonly DataField[];
+}
+
+export interface FilteredUpdateResult<Row> {
+  rowCount: number;
+  rows: Array<Readonly<Row>>;
+}
+
 export interface RevisionMetadata extends TransactionOptions {
   tags?: string[];
   date?: Date;
@@ -100,7 +128,13 @@ export interface RevisionActor {
   id: string;
 }
 
+export interface ReadOptions extends TransactionOptions {
+  forUpdate?: boolean;
+}
+
 export interface GetOptions extends JsonObject {
+  transaction?: PoolClient | null | boolean | JsonObject;
+  forUpdate?: boolean | JsonObject;
   includeSensitive?: string[];
 }
 
@@ -273,7 +307,7 @@ export interface FilterWhereOperators<TRecord extends JsonObject> {
  * Extension of {@link ModelInstance} used by revision-enabled models.
  * Adds revision metadata properties plus helpers such as `newRevision`.
  */
-type RevisionFieldMap = {
+export type RevisionFieldMap = {
   _revID?: string;
   _revUser?: string;
   _revDate?: Date;
@@ -319,9 +353,22 @@ export type InstanceMethod<TInstance extends ModelInstance = ModelInstance> = (
   ...args: unknown[]
 ) => unknown;
 
-export type FilterWhereJoinSpec<TRelations extends string> = Partial<
-  Record<TRelations, boolean | JsonObject>
->;
+export type FilterWhereJoinSpec<
+  TRelations extends string,
+  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+> = keyof TBatchData extends never
+  ? Partial<Record<TRelations, boolean | JsonObject>>
+  : {
+      [Name in TRelations]?:
+        | boolean
+        | (JsonObject & {
+            _apply?: (
+              builder: JoinApplyBuilder<
+                Name extends keyof TBatchData ? TBatchData[Name] : JsonObject
+              >
+            ) => unknown;
+          });
+    };
 
 export type ModelViewBuilder<
   TData extends JsonObject,
@@ -357,6 +404,8 @@ export interface ModelQueryBuilder<
 > extends PromiseLike<TInstance[]> {
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
+  withTransaction(transaction: PoolClient): this;
+  forUpdate(): this;
   includeSensitive(
     fields: string | string[]
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
@@ -394,6 +443,145 @@ export interface ModelQueryBuilder<
   [key: string]: unknown;
 }
 
+type NonEmptyProjectionFields<Field> = readonly [Field, ...Field[]] | readonly [...Field[], Field];
+
+export type RelationProjection<Models extends Record<string, JsonObject>> = {
+  [Name in keyof Models]?: {
+    fields: NonEmptyProjectionFields<Extract<keyof Models[Name], string>>;
+    includeSensitive?: readonly Extract<keyof Models[Name], string>[];
+  };
+};
+
+type IsUnion<Value, Whole = Value> = Value extends Whole
+  ? [Whole] extends [Value]
+    ? false
+    : true
+  : never;
+
+type MandatoryProjectionKeys<Fields> = Fields extends readonly [infer Head, ...infer Tail]
+  ? (IsUnion<Head> extends false ? Head : never) | MandatoryProjectionKeys<Tail>
+  : Fields extends readonly [...infer Prefix, infer Last]
+    ? MandatoryProjectionKeys<Prefix> | (IsUnion<Last> extends false ? Last : never)
+    : never;
+
+type ConservativeProjection<
+  Model,
+  Fields,
+  Selected extends keyof Model,
+> = Fields extends readonly (infer Field)[]
+  ? Pick<Model, Selected | (MandatoryProjectionKeys<Fields> & keyof Model)> &
+      Partial<Pick<Model, Exclude<Field & keyof Model, Selected | MandatoryProjectionKeys<Fields>>>>
+  : never;
+
+type LastUnionMember<Value> = (
+  Value extends unknown
+    ? (accept: () => Value) => void
+    : never
+) extends (accept: infer Overloads) => void
+  ? Overloads extends () => infer Last
+    ? Last
+    : never
+  : never;
+
+type FourAlternatives = [unknown, unknown, unknown, unknown];
+type ExactProjectionBudget = [
+  ...FourAlternatives,
+  ...FourAlternatives,
+  ...FourAlternatives,
+  ...FourAlternatives,
+];
+
+// Add the existing combination count once per alternative, stopping at the budget.
+type CountProjectionChoices<
+  Remaining,
+  Combinations extends unknown[],
+  Total extends unknown[] = [],
+> = Total extends [...ExactProjectionBudget, unknown, ...unknown[]]
+  ? never
+  : [Remaining] extends [never]
+    ? Total
+    : CountProjectionChoices<
+        Exclude<Remaining, LastUnionMember<Remaining>>,
+        Combinations,
+        [...Total, ...Combinations]
+      >;
+
+type ProjectedChoice<
+  Model,
+  Head,
+  Tail,
+  Selected extends keyof Model,
+  Combinations extends unknown[],
+> = Head extends keyof Model ? ProjectedFields<Model, Tail, Selected | Head, Combinations> : never;
+
+type ProjectedUnion<
+  Model,
+  Fields,
+  Head,
+  Tail,
+  Selected extends keyof Model,
+  NextCount extends unknown[],
+> = [NextCount] extends [never]
+  ? ConservativeProjection<Model, Fields, Selected>
+  : ProjectedChoice<Model, Head, Tail, Selected, NextCount>;
+
+type ProjectedFields<
+  Model,
+  Fields,
+  Selected extends keyof Model = never,
+  Combinations extends unknown[] = [unknown],
+> = Fields extends readonly []
+  ? Pick<Model, Selected>
+  : Fields extends readonly [infer Head, ...infer Tail]
+    ? IsUnion<Head> extends true
+      ? ProjectedUnion<
+          Model,
+          Fields,
+          Head,
+          Tail,
+          Selected,
+          CountProjectionChoices<Head, Combinations>
+        >
+      : ProjectedChoice<Model, Head, Tail, Selected, Combinations>
+    : ConservativeProjection<Model, Fields, Selected>;
+
+type ProjectedRelation<Model, Selection> = Selection extends {
+  fields: infer Fields;
+}
+  ? Readonly<ProjectedFields<Model, Fields>> | null
+  : never;
+
+type ProjectedRelationBranch<Models, Selection> = {
+  readonly [Name in keyof Selection & keyof Models as undefined extends Selection[Name]
+    ? never
+    : Name]: ProjectedRelation<Models[Name], Selection[Name]>;
+} & {
+  readonly [Name in keyof Selection & keyof Models as [NonNullable<Selection[Name]>] extends [never]
+    ? never
+    : undefined extends Selection[Name]
+      ? Name
+      : never]?: ProjectedRelation<Models[Name], Selection[Name]>;
+};
+
+export type ProjectedRelations<Models, Selection> = Selection extends unknown
+  ? ProjectedRelationBranch<Models, Selection>
+  : never;
+
+type KeysOfUnion<Value> = Value extends unknown ? keyof Value : never;
+
+declare const persistedModelData: unique symbol;
+
+export type PersistedModelData<Model> = Model extends {
+  readonly [persistedModelData]?: infer Data extends JsonObject;
+}
+  ? Data
+  : never;
+
+export type SelectableModelData<Model> = SelectableData<
+  PersistedModelData<Model>,
+  Model extends { prototype: infer Instance } ? Instance : unknown
+>;
+
 /**
  * Query builder with typed predicates, revision guards, and helpers.
  */
@@ -402,46 +590,71 @@ export interface FilterWhereQueryBuilder<
   TVirtual extends JsonObject,
   TInstance extends ModelInstance<TData, TVirtual>,
   TRelations extends string = string,
+  TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
+  TBatchData extends Record<string, JsonObject> = Record<never, never>,
 > extends PromiseLike<TInstance[]> {
   and(
     criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   select<
-    const Fields extends readonly [
-      Extract<keyof SelectableData<TData, TInstance>, string>,
-      ...Extract<keyof SelectableData<TData, TInstance>, string>[],
-    ],
-  >(...fields: Fields): ProjectedQuery<Pick<SelectableData<TData, TInstance>, Fields[number]>>;
+    const Fields extends NonEmptyProjectionFields<
+      Extract<keyof SelectableData<TData, TInstance>, string>
+    >,
+  >(...fields: Fields): ProjectedQuery<ProjectedFields<SelectableData<TData, TInstance>, Fields>>;
+  selectRelated<
+    const Fields extends readonly Extract<keyof SelectableData<TData, TInstance>, string>[],
+    const Relations extends RelationProjection<TRelationData>,
+  >(options: {
+    fields: Fields;
+    relations: Relations & Record<Exclude<KeysOfUnion<Relations>, keyof TRelationData>, never>;
+  }): ProjectedQuery<
+    ProjectedFields<SelectableData<TData, TInstance>, Fields> &
+      ProjectedRelations<TRelationData, Relations>
+  >;
   or(
     criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
-  includeDeleted(): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
-  includeStale(): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
+  includeDeleted(): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance,
+    TRelations,
+    TRelationData,
+    TBatchData
+  >;
+  includeStale(): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance,
+    TRelations,
+    TRelationData,
+    TBatchData
+  >;
   includeSensitive(
     fields: string | string[]
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   /**
    * Get all revisions of a document (current + archived) ordered by revision date.
    */
   getAllRevisions(
     documentId: string
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   /**
    * Find a specific revision by its revision ID within a document's history.
    */
   getRevisionByRevId(
     revId: string,
     documentId: string
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   orderBy(
     field: Extract<keyof TData, string> | string,
     direction?: 'ASC' | 'DESC'
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   orderByRelation(
     relation: TRelations,
     field: string,
     direction?: 'ASC' | 'DESC'
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   increment<
     K extends Extract<NumericKeys<TData>, string>,
     R extends Extract<keyof TData, string> = K,
@@ -456,44 +669,63 @@ export interface FilterWhereQueryBuilder<
     field: K,
     options?: { by?: number; returning?: R[] }
   ): Promise<{ rowCount: number; rows: Array<Pick<TData, R>> }>;
-  limit(count: number): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  limit(
+    count: number
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   sample(count?: number): Promise<TInstance[]>;
-  offset(count: number): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  offset(
+    count: number
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   /**
    * Include related records. Use `true` for all relations - the system
    * automatically selects inline join for one-to-one or batch loader for
    * one-to-many based on the relation's cardinality in the manifest.
    */
   getJoin(
-    joinSpec: FilterWhereJoinSpec<TRelations>
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+    joinSpec: FilterWhereJoinSpec<TRelations, TBatchData>
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   whereRelated(
     relation: TRelations,
     field: string,
     value: unknown,
     operator?: string
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
+  whereExists<Target extends { tableName: string }>(
+    model: Target,
+    options: ModelCorrelationOptions<Target, SelectableData<TData, TInstance>>
+  ): this;
   whereIn(
     field: Extract<keyof TData, string>,
     values: unknown[],
     options?: { cast?: string }
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   revisionData(
     criteria: FilterWhereLiteral<RevisionDataRecord, FilterWhereOperators<RevisionDataRecord>>
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   groupBy(
     fields: string | string[]
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
+  withTransaction(transaction: PoolClient): this;
+  forUpdate(): this;
   count(): Promise<number>;
   average(field: Extract<keyof TData, string>): Promise<number | null>;
   aggregateGrouped(
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options?: { aggregateField?: string }
   ): Promise<Map<string, number>>;
+  update<const Fields extends readonly Extract<keyof TData, string>[] = readonly []>(
+    data: Partial<TData>,
+    options?: Omit<FilteredUpdateOptions<Extract<keyof TData, string>>, 'returning'> & {
+      returning?: Fields;
+    }
+  ): Promise<FilteredUpdateResult<ProjectedFields<TData, Fields>>>;
   delete(options?: DeleteOptions): Promise<number>;
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+    options: CompositeFeedOptions<TData, K>
+  ): Promise<ChronologicalFeedPage<CompositeFeedCursor, TInstance>>;
   chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;
@@ -510,8 +742,11 @@ export interface ModelConstructor<
   TVirtual extends JsonObject = JsonObject,
   TInstance extends ModelInstance<TData, TVirtual> = ModelInstance<TData, TVirtual>,
   TRelations extends string = string,
+  TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
+  TBatchData extends Record<string, JsonObject> = Record<never, never>,
 > {
   new (data?: Partial<TData & TVirtual>): TInstance;
+  [persistedModelData]?: TData;
   tableName: string;
   schema: Record<string, ModelSchemaField>;
   dal: DataAccessLayer;
@@ -519,13 +754,15 @@ export interface ModelConstructor<
 
   createFromRow(row: JsonObject): TInstance;
 
-  get(id: string, options?: GetOptions): Promise<TInstance>;
+  get(id: string, options?: GetOptions, readOptions?: ReadOptions): Promise<TInstance>;
   getAll(...ids: string[]): Promise<TInstance[]>;
+  getAll(options: ReadOptions, ...ids: string[]): Promise<TInstance[]>;
   filterWhere(
     criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
-  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   create(data: Partial<TData>, options?: JsonObject): Promise<TInstance>;
   upsert(data: Partial<TData>, options: UpsertOptions<TData>): Promise<TInstance>;
+  insertIfAbsent(data: Partial<TData>, options: InsertIfAbsentOptions<TData>): Promise<boolean>;
   update(id: string, data: Partial<TData>): Promise<TInstance>;
   delete(id: string, options?: DeleteOptions): Promise<boolean>;
 
@@ -594,7 +831,9 @@ export interface VersionedModelConstructor<
     TVirtual
   >,
   TRelations extends string = string,
-> extends ModelConstructor<TData, TVirtual, TInstance, TRelations> {
+  TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
+  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+> extends ModelConstructor<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData> {
   createFirstRevision(user: RevisionActor, options?: RevisionMetadata): Promise<TInstance>;
   getNotStaleOrDeleted(id: string, joinOptions?: JoinOptions): Promise<TInstance>;
 }

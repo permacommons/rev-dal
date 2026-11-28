@@ -40,12 +40,49 @@ try {
     `import createDal from 'rev-dal';\n` +
       `import type { DataAccessLayer } from 'rev-dal/lib/data-access-layer';\n` +
       modules.map(name => `import 'rev-dal/lib/${name}';\n`).join('') +
-      'const dal: DataAccessLayer = createDal();\nvoid dal;\n'
+      `import { defineInstanceMethods } from 'rev-dal/lib/create-model';
+import types from 'rev-dal/lib/type';
+const dal: DataAccessLayer = createDal();
+void dal;
+const manifest = {
+  tableName: 'items',
+  hasRevisions: false,
+  schema: { label: types.string().required() },
+} as const;
+const methods = defineInstanceMethods(manifest, {
+  inspect(value) {
+    // @ts-expect-error Unannotated parameters are unknown.
+    const text: string = value;
+    return this.label + typeof value;
+  },
+  format(value: number): string {
+    return this.inspect(value);
+  },
+});
+const result: string = methods.format(42);
+void result;
+type ExpectString<T extends string> = T;
+type _InspectReturn = ExpectString<ReturnType<typeof methods.inspect>>;
+// @ts-expect-error The declared number parameter remains part of the signature.
+methods.format('42');
+// @ts-expect-error The helper accepts only callable values.
+defineInstanceMethods(manifest, { inspect: 'text' });
+`
   );
   const tsc = fileURLToPath(new URL('../node_modules/typescript/bin/tsc', import.meta.url));
   run(
     'node',
-    [tsc, '--noEmit', '--module', 'NodeNext', '--target', 'ES2022', '--skipLibCheck', 'smoke.mts'],
+    [
+      tsc,
+      '--noEmit',
+      '--module',
+      'NodeNext',
+      '--target',
+      'ES2022',
+      '--strict',
+      '--skipLibCheck',
+      'smoke.mts',
+    ],
     { cwd: directory, stdio: 'inherit' }
   );
   // Ordinary commits need no release notes; a prepared version must have valid notes.

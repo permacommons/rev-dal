@@ -1,5 +1,6 @@
 import createDataAccessLayer, { DataAccessLayer } from '../../src/index.js';
 import {
+  defineInstanceMethods,
   defineModel,
   defineStaticMethods,
   type ManifestModel,
@@ -18,7 +19,7 @@ import type {
 import types from '../../src/lib/type.js';
 import type { Equal, Expect, IsAssignable, Not } from './type-helpers.js';
 
-const userManifest = {
+const userSchemaManifest = {
   tableName: 'users',
   hasRevisions: false as const,
   schema: {
@@ -26,8 +27,7 @@ const userManifest = {
     displayName: types.string().required(),
     email: types.string(),
     teamId: types.string(),
-    // Literal virtual marker: see projection.types.ts.
-    urlName: { isVirtual: true as const, validate: () => '' },
+    urlName: types.virtual().returns<string>().required(),
   },
   camelToSnake: { displayName: 'display_name', teamId: 'team_id' },
   relations: [
@@ -44,11 +44,26 @@ const userManifest = {
       return email;
     },
   },
-  instanceMethods: {
-    label(): string {
-      return this.displayName;
-    },
+} as const satisfies ModelManifest;
+
+const userInstanceMethods = defineInstanceMethods(userSchemaManifest, {
+  label(): string {
+    return this.displayName;
   },
+  virtualLabel() {
+    return this.urlName;
+  },
+  checkUnknownField() {
+    // @ts-expect-error Typo in the instance field name
+    return this.dispayName;
+  },
+});
+// @ts-expect-error Instance method definitions must be callable values.
+defineInstanceMethods(userSchemaManifest, { label: 'text' });
+
+const userManifest = {
+  ...userSchemaManifest,
+  instanceMethods: userInstanceMethods,
 } as const satisfies ModelManifest;
 
 const pageManifest = {
@@ -67,6 +82,13 @@ const factoryDal = createDataAccessLayer();
 // --- Manifest overload ------------------------------------------------------
 
 const User = concreteDal.getModel(userManifest);
+// Relation keys remain valid even when their names overlap read options.
+User.get('id', { transaction: true });
+User.get('id', { forUpdate: true });
+User.get('id', { transaction: {} });
+User.get('id', { forUpdate: {} });
+User.get('id', { readOptions: true });
+User.get('id', { transaction: true }, { forUpdate: true });
 type _concreteUser = Expect<Equal<typeof User, InferConstructor<typeof userManifest>>>;
 const FactoryUser = factoryDal.getModel(userManifest);
 type _factoryUser = Expect<Equal<typeof FactoryUser, typeof User>>;
@@ -102,9 +124,10 @@ type UserInstance = InferInstance<typeof userManifest>;
 type _requiredId = Expect<Equal<UserInstance['id'], string>>;
 type _optionalEmail = Expect<Equal<UserInstance['email'], string | null | undefined>>;
 
-// Inline manifest methods are typed.
+// Manifest methods preserve their inferred return types.
 type _staticMethod = Expect<Equal<ReturnType<typeof User.findByEmail>, Promise<string | null>>>;
 type _instanceMethod = Expect<Equal<ReturnType<UserInstance['label']>, string>>;
+type _virtualMethod = Expect<Equal<ReturnType<UserInstance['virtualLabel']>, string>>;
 
 // Revision APIs only exist on revisioned manifests.
 const Page = structuralDal.getModel(pageManifest);
@@ -130,7 +153,20 @@ const teamStaticMethods = defineStaticMethods(methodFreeManifest, {
   async findByName(name: string): Promise<string | null> {
     return name;
   },
+  byId(id: string) {
+    return this.filterWhere({ id }).select('id');
+  },
+  newTeam() {
+    return new this({ id: 'team' });
+  },
+  checkUnknownMethod() {
+    // @ts-expect-error Typo in the static method name
+    return this.filerWhere;
+  },
 });
+type _typedStaticThis = Expect<
+  Equal<Awaited<ReturnType<typeof teamStaticMethods.byId>>[number], { readonly id: string }>
+>;
 
 const TeamHandle = defineModel(methodFreeManifest, {
   staticMethods: teamStaticMethods,

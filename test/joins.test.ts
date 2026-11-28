@@ -20,6 +20,7 @@ type Thing = JsonObject & {
   owner?: Person | null;
   editor?: Person | null;
   parent?: Thing | null;
+  nullableTarget?: Person | null;
 };
 type ThingQuery = {
   getJoin(spec: JsonObject): ThingQuery;
@@ -82,6 +83,10 @@ before(async () => {
           )
         `,
       },
+      {
+        name: 'nullable_targets',
+        create: (tableName: string) => `CREATE TABLE ${tableName} (id TEXT, name TEXT)`,
+      },
     ],
     modelDefs: [
       {
@@ -137,13 +142,28 @@ before(async () => {
           ],
         },
       },
+      {
+        name: 'nullable_targets',
+        hasRevisions: false,
+        schema: { id: types.string(), name: types.string() },
+      },
     ],
   });
   Things = fixture.models.things as unknown as ThingModel;
+  Things.defineRelation('nullableTarget', {
+    targetTable: 'nullable_targets',
+    sourceColumn: 'owner_note',
+    targetColumn: 'id',
+    condition: `${Things.tableName}.owner_note IS NOT DISTINCT FROM ${fixture.models.nullable_targets.tableName}.id`,
+    cardinality: 'one',
+  });
 });
 
 beforeEach(async () => {
-  await fixture.cleanupTables(['things', 'people']);
+  await fixture.cleanupTables(['things', 'people', 'nullable_targets']);
+  await fixture.dal.query(
+    `INSERT INTO ${fixture.getTableName('nullable_targets')} VALUES (NULL, NULL)`
+  );
   await fixture.dal.query(
     `INSERT INTO ${fixture.getTableName('people')} (id, name, owner_level) VALUES ($1, 'Alice', 3), ($2, 'Bob', 7)`,
     [alice, bob]
@@ -178,6 +198,15 @@ test('an unmatched inline join yields null without touching main columns', async
   assert.strictEqual(thing.owner, null);
   assert.strictEqual(thing._data.owner_id, null);
   assert.strictEqual(thing._data.owner_note, 'none yet');
+});
+
+test('a matched inline join remains present when all selected target fields are null', async () => {
+  const id = await insertThing({ title: 'Nullable match', ownerID: null, ownerNote: null });
+  const [thing] = await Things.filterWhere({ id }).getJoin({ nullableTarget: true }).run();
+
+  assert.ok(thing.nullableTarget);
+  assert.equal(thing.nullableTarget._data.id, null);
+  assert.equal(thing.nullableTarget._data.name, null);
 });
 
 test('two to-one relations to the same table both load (the second via a batch query)', async () => {
@@ -253,11 +282,12 @@ test('whereRelated and orderByRelation keep main-table columns intact', async ()
   );
 });
 
-test('joined columns are aliased as "relation.column"', () => {
+test('joined columns use short SQL result names', () => {
   const { sql } = Things.filterWhere({}).getJoin({ owner: true })._builder._buildSelectQuery();
-  assert.match(sql, /\.id AS "owner\.id"/);
-  assert.match(sql, /\.owner_level AS "owner\.owner_level"/);
-  assert.doesNotMatch(sql, /AS "owner_/);
+  const aliases = [...sql.matchAll(/AS "([^"]+)"/g)].map(match => match[1]);
+  assert.ok(aliases.length > 0);
+  assert.equal(new Set(aliases).size, aliases.length);
+  assert.ok(aliases.every(alias => Buffer.byteLength(alias) <= 63));
 });
 
 test('relation names must be plain identifiers', () => {
