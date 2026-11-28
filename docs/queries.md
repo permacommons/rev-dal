@@ -112,6 +112,26 @@ or grouping columns are added implicitly. Use
 views continue to project hydrated models in JavaScript and do not reduce SQL
 result columns.
 
+### Composite chronological cursors
+
+For feeds whose timestamps can tie or have microseconds, pass a persisted,
+unique tie-breaker such as `id`. The database orders by the timestamp and
+tie-breaker in the same direction and excludes rows with null cursor fields.
+Pass the returned cursor object unchanged to the next page. Its timestamp
+and tie-breaker are lossless strings taken directly from PostgreSQL.
+
+```typescript
+const page = await Change.filterWhere({}).chronologicalFeed({
+  cursorField: 'createdAt',
+  tieBreaker: 'id',
+  direction: 'DESC',
+  limit: 25,
+  cursor: previousPage?.nextCursor,
+});
+```
+
+Omitting `tieBreaker` uses the original single-field cursor API.
+
 ### Transaction-bound reads
 
 Use `withTransaction(transaction)` on a query builder before executing or

@@ -3,6 +3,7 @@ import { convertPostgreSQLError } from './errors.js';
 import type Model from './model.js';
 import type { ModelRuntime } from './model.js';
 import type {
+  CompositeFeedCursor,
   DataAccessLayer,
   DeleteOptions,
   FilteredUpdateOptions,
@@ -123,7 +124,14 @@ interface RawPredicate extends JsonObject {
   values?: unknown[];
 }
 
-type Predicate = BasicPredicate | GroupPredicate | RawPredicate;
+interface TuplePredicate extends JsonObject {
+  type: 'tuple';
+  columns: readonly [string, string];
+  operator: '>' | '<';
+  values: readonly [string, string];
+}
+
+type Predicate = BasicPredicate | GroupPredicate | RawPredicate | TuplePredicate;
 
 interface RelationJoinInfo extends JsonObject {
   type: 'through' | 'direct';
@@ -449,11 +457,15 @@ class QueryBuilder<
   }
 
   _returningColumn(field: string, operation: string): string {
+    return `${this._readableColumn(field, operation)} AS ${quoteIdentifier(field)}`;
+  }
+
+  _readableColumn(field: string, operation: string): string {
     const { definition, column } = this._persistedField(field, operation);
     if (definition.isSensitive && !this._includeSensitive.includes(field)) {
       throw new TypeError(`${operation}('${field}') requires includeSensitive('${field}').`);
     }
-    return `${column} AS ${quoteIdentifier(field)}`;
+    return column;
   }
 
   /**
@@ -1018,17 +1030,26 @@ class QueryBuilder<
    * @returns {Promise<Array>} Query results
    */
   async run(): Promise<TInstance[]> {
+    return (await this._runRows()).rows;
+  }
+
+  async _runRows(extraColumns: Record<string, string> = {}) {
     try {
-      // Handle complex joins that require separate queries
-      if (this._complexJoins && Object.keys(this._complexJoins).length > 0) {
-        return await this._runWithComplexJoins();
-      }
-
-      const { sql, params } = this._buildSelectQuery();
+      const { sql, params } = this._buildSelectQuery(extraColumns);
       const result = await this.dal.query(sql, params, this._transaction);
-
-      // Process results with simple joins
-      return await this._processResults(result.rows as Record<string, unknown>[]);
+      const aliases = Object.keys(extraColumns);
+      const metadata = aliases.length
+        ? result.rows.map(row => {
+            const extra = Object.fromEntries(aliases.map(alias => [alias, row[alias]]));
+            for (const alias of aliases) delete row[alias];
+            return extra;
+          })
+        : [];
+      const rows = await this._processResults(result.rows);
+      for (const [name, spec] of Object.entries(this._complexJoins ?? {})) {
+        await this._processComplexJoin(rows, name, spec);
+      }
+      return { rows, metadata };
     } catch (error) {
       throw convertPostgreSQLError(error);
     }
@@ -1073,17 +1094,60 @@ class QueryBuilder<
    * @private
    */
   async _runWithComplexJoins(): Promise<TInstance[]> {
-    // First get the main results
-    const mainQuery = this._buildSelectQuery();
-    const mainResult = await this.dal.query(mainQuery.sql, mainQuery.params, this._transaction);
-    const mainRows = await this._processResults(mainResult.rows as Record<string, unknown>[]);
+    return (await this._runRows()).rows;
+  }
 
-    // Process each complex join
-    for (const [relationName, joinSpec] of Object.entries(this._complexJoins ?? {})) {
-      await this._processComplexJoin(mainRows, relationName, joinSpec);
+  async _runCompositeFeed(
+    cursorField: string,
+    tieBreaker: string,
+    direction: SortDirection,
+    limit: number,
+    cursor?: CompositeFeedCursor
+  ) {
+    if (cursorField === tieBreaker)
+      throw new TypeError('The tie-breaker must be a different field.');
+    if (this._offset !== null)
+      throw new TypeError('Composite cursor pagination cannot use offset().');
+    const snapshot = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+    snapshot._where = [...this._where];
+    const table = this.tableName.split('.').map(quoteIdentifier).join('.');
+    const timestamp = `${table}.${this._readableColumn(cursorField, 'chronologicalFeed')}`;
+    const tie = `${table}.${this._readableColumn(tieBreaker, 'chronologicalFeed')}`;
+    snapshot._where.push({ type: 'raw', sql: `${timestamp} IS NOT NULL AND ${tie} IS NOT NULL` });
+    if (cursor != null) {
+      if (typeof cursor.timestamp !== 'string' || typeof cursor.tieBreaker !== 'string') {
+        throw new TypeError('A composite cursor requires timestamp and tieBreaker strings.');
+      }
+      snapshot._where.push({
+        type: 'tuple',
+        columns: [timestamp, tie],
+        operator: direction === 'ASC' ? '>' : '<',
+        values: [cursor.timestamp, cursor.tieBreaker],
+      });
     }
-
-    return mainRows;
+    snapshot._orderBy = [`${timestamp} ${direction}`, `${tie} ${direction}`];
+    snapshot.limit(limit + 1);
+    const columns = new Set(this.modelClass.getColumnNames(this._includeSensitive));
+    let timestampAlias = '__rev_dal_feed_timestamp';
+    let tieAlias = '__rev_dal_feed_tie';
+    while (columns.has(timestampAlias)) timestampAlias += '_';
+    while (columns.has(tieAlias)) tieAlias += '_';
+    const { rows, metadata } = await snapshot._runRows({
+      [timestampAlias]: `to_json(${timestamp}) #>> '{}'`,
+      [tieAlias]: `${tie}::text`,
+    });
+    const hasMore = rows.length > limit;
+    const last = metadata[limit - 1];
+    return {
+      rows: hasMore ? rows.slice(0, limit) : rows,
+      hasMore,
+      nextCursor: hasMore
+        ? {
+            timestamp: String(last[timestampAlias]),
+            tieBreaker: String(last[tieAlias]),
+          }
+        : undefined,
+    };
   }
 
   /**
@@ -1940,6 +2004,14 @@ class QueryBuilder<
       return `(${inner.join(` ${conjunction} `)})`;
     }
 
+    if (predicate.type === 'tuple') {
+      const placeholders = predicate.values.map(value => {
+        context.params.push(value);
+        return context.getNextPlaceholder();
+      });
+      return `(${predicate.columns.join(', ')}) ${predicate.operator} (${placeholders.join(', ')})`;
+    }
+
     if (predicate.type === 'raw' && predicate.sql) {
       // Raw predicates may contribute their own parameters
       if (Array.isArray(predicate.values)) {
@@ -2018,7 +2090,7 @@ class QueryBuilder<
    * @returns {{ sql: string, params: Array }} SQL query and parameters
    * @private
    */
-  _buildSelectQuery() {
+  _buildSelectQuery(extraColumns: Record<string, string> = {}) {
     let selectClause = this._select.join(', ');
 
     // Replace SELECT * with explicit column list to exclude sensitive fields
@@ -2061,7 +2133,10 @@ class QueryBuilder<
       }
     }
 
-    let query = `SELECT ${selectClause} FROM ${this.tableName}`;
+    const extras = Object.entries(extraColumns).map(
+      ([alias, expression]) => `${expression} AS ${quoteIdentifier(alias)}`
+    );
+    let query = `SELECT ${[selectClause, ...extras].join(', ')} FROM ${this.tableName}`;
 
     if (this._joins.length > 0) {
       query += ' ' + this._joins.join(' ');

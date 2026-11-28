@@ -48,6 +48,20 @@ export interface ChronologicalFeedOptions<
   limit?: number;
 }
 
+export interface CompositeFeedCursor {
+  timestamp: string;
+  tieBreaker: string;
+}
+
+export type CompositeFeedOptions<
+  TData extends JsonObject,
+  K extends Extract<DateKeys<TData>, string>,
+> = Omit<ChronologicalFeedOptions<TData, K>, 'cursor'> & {
+  /** Persisted field whose value uniquely identifies a matching row. */
+  tieBreaker: Extract<keyof TData, string>;
+  cursor?: CompositeFeedCursor;
+};
+
 type OperatorResultForKey<TOps, K extends PropertyKey> = {
   [P in keyof TOps]: TOps[P] extends (
     ...args: unknown[]
@@ -520,6 +534,9 @@ export interface FilterWhereQueryBuilder<
   ): Promise<FilteredUpdateResult<Pick<TData, R>>>;
   delete(options?: DeleteOptions): Promise<number>;
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+    options: CompositeFeedOptions<TData, K>
+  ): Promise<ChronologicalFeedPage<CompositeFeedCursor, TInstance>>;
   chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;

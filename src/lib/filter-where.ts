@@ -8,6 +8,8 @@ import type {
 import type {
   ChronologicalFeedOptions,
   ChronologicalFeedPage,
+  CompositeFeedCursor,
+  CompositeFeedOptions,
   DateKeys,
   DeleteOptions,
   FilteredUpdateOptions,
@@ -626,8 +628,14 @@ class FilterWhereBuilder<
    * @param options Cursor pagination options.
    */
   async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+    options: CompositeFeedOptions<TData, K>
+  ): Promise<ChronologicalFeedPage<CompositeFeedCursor, TInstance>>;
+  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
-  ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>> {
+  ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;
+  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+    options: ChronologicalFeedOptions<TData, K> | CompositeFeedOptions<TData, K>
+  ): Promise<ChronologicalFeedPage<NonNullable<TData[K]> | CompositeFeedCursor, TInstance>> {
     const { cursorField, cursor, direction: rawDirection = 'DESC', limit = 10 } = options ?? {};
     const direction = normalizeSortDirection(rawDirection);
     const normalizedLimit = Math.max(0, Math.floor(limit));
@@ -640,6 +648,16 @@ class FilterWhereBuilder<
         hasMore: false,
         nextCursor: undefined,
       };
+    }
+
+    if (options && 'tieBreaker' in options) {
+      return this._builder._runCompositeFeed(
+        options.cursorField,
+        options.tieBreaker,
+        direction,
+        normalizedLimit,
+        options.cursor
+      );
     }
 
     const dbField = this._builder._resolveFieldName(cursorField as string | symbol);

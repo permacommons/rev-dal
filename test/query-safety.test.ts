@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { after, before, beforeEach } from 'node:test';
 
-import type { DeleteOptions, JsonObject } from '../src/lib/model-types.js';
+import type { CompositeFeedCursor, DeleteOptions, JsonObject } from '../src/lib/model-types.js';
 import types from '../src/lib/type.js';
 import type { PostgresFixture } from './helpers/postgres-fixture.js';
 import { createPostgresFixture } from './helpers/postgres-fixture.js';
@@ -88,7 +88,8 @@ before(async () => {
           CREATE TABLE ${tableName} (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             label TEXT NOT NULL,
-            tags TEXT[] NOT NULL DEFAULT '{}'
+            tags TEXT[] NOT NULL DEFAULT '{}',
+            created_at TIMESTAMPTZ
           )
         `,
       },
@@ -98,10 +99,12 @@ before(async () => {
       {
         name: 'labels',
         hasRevisions: false,
+        camelToSnake: { createdAt: 'created_at' },
         schema: {
           id: types.string().uuid(4),
           label: types.string(),
           tags: types.array(types.string()),
+          createdAt: types.date(),
         },
       },
     ],
@@ -220,6 +223,40 @@ test('chronologicalFeed rejects an invalid direction', async () => {
       }),
     TypeError
   );
+});
+
+test('composite chronological feed traverses timestamp ties and microseconds in both directions', async () => {
+  const table = fixture.getTableName('labels');
+  await fixture.dal.query(`
+    INSERT INTO ${table} (id, label, created_at) VALUES
+      ('00000000-0000-4000-8000-000000000001', 'first',  '2026-01-01 00:00:00.123456Z'),
+      ('00000000-0000-4000-8000-000000000002', 'second', '2026-01-01 00:00:00.123456Z'),
+      ('00000000-0000-4000-8000-000000000003', 'third',  '2026-01-01 00:00:00.123457Z'),
+      ('00000000-0000-4000-8000-000000000004', 'fourth', '2026-01-01 00:00:00.123458Z'),
+      ('00000000-0000-4000-8000-000000000005', 'undated', NULL)
+  `);
+  for (const direction of ['ASC', 'DESC'] as const) {
+    const query = fixture.models.labels.filterWhere({});
+    const labels = [];
+    let cursor: CompositeFeedCursor | undefined;
+    for (let i = 0; i < 4; i++) {
+      const page = await query.chronologicalFeed({
+        cursorField: 'createdAt',
+        tieBreaker: 'id',
+        cursor,
+        direction,
+        limit: 1,
+      });
+      assert.equal(page.rows.length, 1);
+      labels.push(page.rows[0].label);
+      assert.equal(page.hasMore, i < 3);
+      cursor = page.nextCursor;
+      if (i < 3) assert.match(cursor?.timestamp ?? '', /\.12345[678]/);
+    }
+    const expected = ['first', 'second', 'third', 'fourth'];
+    assert.deepEqual(labels, direction === 'ASC' ? expected : expected.reverse());
+    assert.equal(cursor, undefined);
+  }
 });
 
 test('whereIn with an empty array matches no rows', async () => {
