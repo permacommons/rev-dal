@@ -411,9 +411,114 @@ class QueryBuilder<
       return `${this.tableName.split('.').map(quoteIdentifier).join('.')}.${column}`;
     });
 
-    // Compile SQL now: later builder mutations, including nested predicate values,
-    // cannot affect this query. The original SELECT list and limit stay intact.
     const snapshot = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+    return snapshot._compileProjection(columns, row =>
+      Object.fromEntries(selected.map(field => [field, row[field]]))
+    );
+  }
+
+  _projectRelations(
+    fields: readonly string[],
+    relations: Record<string, { fields: readonly string[]; includeSensitive?: readonly string[] }>
+  ): ProjectedQuery<Record<string, unknown>> {
+    if (
+      this._groupBy.length ||
+      Object.keys(this._complexJoins ?? {}).length ||
+      Object.values(this._simpleJoins ?? {}).some(join => join.cardinality !== 'one')
+    ) {
+      throw new TypeError('selectRelated() requires a root query with only to-one joins.');
+    }
+    const snapshot = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+    snapshot._joins = [...this._joins];
+    snapshot._simpleJoins = Object.assign(Object.create(null), this._simpleJoins);
+    const qualify = (reference: string) => reference.split('.').map(quoteIdentifier).join('.');
+    const root = qualify(this.tableName);
+    const rootFields = [...new Set(fields)];
+    const columns = rootFields.map(
+      field => `${root}.${this._returningColumn(field, 'selectRelated')}`
+    );
+    const readers = Object.entries(relations).map(([name, selection], index) => {
+      if (rootFields.includes(name))
+        throw new TypeError(`Projection field '${name}' clashes with a relation.`);
+      const join = snapshot._getJoinInfo(name);
+      if (!join || join.cardinality !== 'one') {
+        throw new TypeError(
+          `selectRelated() requires a declared to-one relation; received '${name}'.`
+        );
+      }
+      if (!selection.fields.length) throw new TypeError(`Select at least one field on '${name}'.`);
+      const target = snapshot._getRelatedModel(name, join);
+      if (!target) throw new Error(`Related model not found for relation '${name}'.`);
+      let reference = qualify(join.table);
+      if (!Object.hasOwn(snapshot._simpleJoins ?? {}, name)) {
+        if (join.type === 'direct' && snapshot._inlineJoinConflict(join)) {
+          reference = quoteIdentifier(`__rev_dal_relation_${index}`);
+          const expected = `${this.tableName}.${join.sourceColumn} = ${join.table}.${join.targetColumn}`;
+          if (join.condition !== expected) {
+            throw new Error(`Cannot alias relation '${name}' with a custom join condition.`);
+          }
+          let condition = `${root}.${quoteIdentifier(join.sourceColumn)} = ${reference}.${quoteIdentifier(join.targetColumn)}`;
+          if (join.hasRevisions) {
+            condition += ` AND ${reference}._old_rev_of IS NULL AND ${reference}._rev_deleted IS NOT TRUE`;
+          }
+          snapshot._joins.push(`LEFT JOIN ${qualify(join.table)} AS ${reference} ON ${condition}`);
+        } else {
+          snapshot._addSimpleJoin(name);
+        }
+      }
+
+      const usedAliases = new Set(rootFields);
+      const pickAlias = (suffix: string) => {
+        let alias = `__rev_dal_projection_${index}_${suffix}`;
+        while (usedAliases.has(alias)) alias += '_';
+        usedAliases.add(alias);
+        return alias;
+      };
+      const marker = pickAlias('present');
+      columns.push(
+        `(${reference}.${quoteIdentifier(join.targetColumn)} IS NOT NULL) AS ${quoteIdentifier(marker)}`
+      );
+      const fields = [...new Set(selection.fields)].map((field, fieldIndex) => {
+        const definition = Object.hasOwn(target.schema, field) ? target.schema[field] : undefined;
+        if (!definition || definition.isVirtual) {
+          throw new TypeError(
+            `selectRelated() requires a persisted field on '${name}'; received '${field}'.`
+          );
+        }
+        if (definition.isSensitive && !selection.includeSensitive?.includes(field)) {
+          throw new TypeError(
+            `Selecting '${name}.${field}' requires the relation's includeSensitive option.`
+          );
+        }
+        const alias = pickAlias(String(fieldIndex));
+        columns.push(
+          `${reference}.${quoteIdentifier(target._getDbFieldName(field))} AS ${quoteIdentifier(alias)}`
+        );
+        return [field, alias] as const;
+      });
+      return {
+        name,
+        read: (row: JsonObject) =>
+          row[marker]
+            ? Object.freeze(Object.fromEntries(fields.map(([field, alias]) => [field, row[alias]])))
+            : null,
+      };
+    });
+    if (!columns.length) throw new TypeError('selectRelated() requires at least one field.');
+    return snapshot._compileProjection(columns, row =>
+      Object.fromEntries([
+        ...rootFields.map(field => [field, row[field]]),
+        ...readers.map(({ name, read }) => [name, read(row)]),
+      ])
+    );
+  }
+
+  _compileProjection(
+    columns: string[],
+    read: (row: JsonObject) => JsonObject
+  ): ProjectedQuery<JsonObject> {
+    // Compile now so later mutations of the originating builder cannot alter the projection.
+    const snapshot = this;
     snapshot._select = columns;
     const all = snapshot._buildSelectQuery();
     snapshot._limit = this._limit === 0 ? 0 : 1;
@@ -424,9 +529,7 @@ class QueryBuilder<
     const execute = async ({ sql, params }: { sql: string; params: unknown[] }) => {
       try {
         const result = await dal.query(sql, cloneRowValue(params), snapshot._transaction);
-        return result.rows.map(row =>
-          Object.freeze(Object.fromEntries(selected.map(field => [field, row[field]])))
-        );
+        return result.rows.map(row => Object.freeze(read(row)));
       } catch (error) {
         throw convertPostgreSQLError(error);
       }

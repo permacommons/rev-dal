@@ -48,3 +48,43 @@ type _updated = Expect<Equal<Awaited<typeof updated>['rows'][number], { readonly
 Plain.filterWhere({ id: 'page' }).update({ body: 42 });
 // @ts-expect-error Returning excludes virtual fields
 Plain.filterWhere({ id: 'page' }).update({ body: 'new' }, { returning: ['computed'] });
+
+const Actor = referenceModel({
+  tableName: 'actors',
+  hasRevisions: false,
+  schema: {
+    id: types.string().required(),
+    displayName: types.string().required(),
+    email: types.string().sensitive(),
+    virtualName: types.virtual().returns<string>(),
+  },
+} as const satisfies ModelManifest);
+const Notification = referenceModel({
+  tableName: 'notifications',
+  hasRevisions: false,
+  schema: { id: types.string().required(), actorId: types.string() },
+  relations: [
+    { name: 'actor', target: () => Actor, sourceKey: 'actorId', cardinality: 'one' },
+    { name: 'actors', target: () => Actor, sourceKey: 'actorId', cardinality: 'many' },
+  ],
+} as const satisfies ModelManifest);
+const projections = Notification.filterWhere({})
+  .orderBy('id')
+  .limit(10)
+  .selectRelated({
+    fields: ['id'],
+    relations: { actor: { fields: ['displayName'] } },
+  });
+type NotificationRow = Awaited<typeof projections>[number];
+type _notificationFields = Expect<Equal<keyof NotificationRow, 'id' | 'actor'>>;
+type _actor = Expect<Equal<NotificationRow['actor'], Readonly<{ displayName: string }> | null>>;
+Notification.filterWhere({}).selectRelated({
+  fields: ['id'],
+  // @ts-expect-error To-many relations cannot be projected
+  relations: { actors: { fields: ['displayName'] } },
+});
+Notification.filterWhere({}).selectRelated({
+  fields: ['id'],
+  // @ts-expect-error Virtual fields cannot be selected from a relation
+  relations: { actor: { fields: ['virtualName'] } },
+});

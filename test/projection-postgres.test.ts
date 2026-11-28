@@ -4,6 +4,107 @@ import test from 'node:test';
 import types from '../src/lib/type.js';
 import { createPostgresFixture } from './helpers/postgres-fixture.js';
 
+test('to-one projections retain root order, pagination, left joins and field opt-ins', async () => {
+  const fixture = await createPostgresFixture({
+    schemaPrefix: 'rev_dal_projection_relations',
+    tableDefs: [
+      {
+        name: 'actors',
+        create: table => `CREATE TABLE ${table} (
+          id TEXT PRIMARY KEY, display_name TEXT, secret TEXT, biography TEXT
+        )`,
+      },
+      {
+        name: 'notifications',
+        create: table => `CREATE TABLE ${table} (
+          id TEXT PRIMARY KEY, actor_id TEXT, editor_id TEXT, body TEXT
+        )`,
+      },
+    ],
+    modelDefs: [
+      {
+        name: 'actors',
+        hasRevisions: false,
+        schema: {
+          id: types.string(),
+          displayName: types.string(),
+          secret: types.string().sensitive(),
+          biography: types.string(),
+        },
+        camelToSnake: { displayName: 'display_name' },
+      },
+      {
+        name: 'notifications',
+        hasRevisions: false,
+        schema: {
+          id: types.string(),
+          actorId: types.string(),
+          editorId: types.string(),
+          body: types.string(),
+        },
+        camelToSnake: { actorId: 'actor_id', editorId: 'editor_id' },
+        options: {
+          relations: [
+            {
+              name: 'actor',
+              targetTable: 'actors',
+              sourceColumn: 'actor_id',
+              targetColumn: 'id',
+              cardinality: 'one',
+            },
+            {
+              name: 'editor',
+              targetTable: 'actors',
+              sourceColumn: 'editor_id',
+              targetColumn: 'id',
+              cardinality: 'one',
+            },
+          ],
+        },
+      },
+    ],
+  });
+  try {
+    const Notification = fixture.models.notifications;
+    const Actors = fixture.models.actors.tableName;
+    await fixture.dal.query(`INSERT INTO ${Actors} VALUES
+      ('a', 'Ada', 'private', 'long biography'), ('b', NULL, 'hidden', 'other biography')`);
+    await fixture.dal.query(`INSERT INTO ${Notification.tableName} VALUES
+      ('1', 'a', 'b', 'body'), ('2', 'b', 'a', 'body'), ('3', NULL, 'b', 'body')`);
+
+    const calls: string[] = [];
+    const originalQuery = fixture.dal.query.bind(fixture.dal);
+    fixture.dal.query = (sql, params, client) => {
+      calls.push(sql);
+      return originalQuery(sql, params, client);
+    };
+    const query = Notification.filterWhere({}).orderBy('id').offset(1).limit(2);
+    const projected = query.selectRelated({
+      fields: ['id'],
+      relations: { actor: { fields: ['displayName'] }, editor: { fields: ['displayName'] } },
+    });
+    assert.deepEqual(await projected, [
+      { id: '2', actor: { displayName: null }, editor: { displayName: 'Ada' } },
+      { id: '3', actor: null, editor: { displayName: null } },
+    ]);
+    assert.equal(calls.length, 1);
+    assert.doesNotMatch(calls[0], /biography|body|secret|\.\*/);
+    assert.throws(
+      () => query.selectRelated({ fields: ['id'], relations: { actor: { fields: ['secret'] } } }),
+      /includeSensitive/
+    );
+    const secret = await query
+      .selectRelated({
+        fields: ['id'],
+        relations: { actor: { fields: ['secret'], includeSensitive: ['secret'] } },
+      })
+      .first();
+    assert.deepEqual(secret, { id: '2', actor: { secret: 'hidden' } });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test('projection reads mapped revision metadata and JSON from PostgreSQL without bodies', async () => {
   const fixture = await createPostgresFixture({
     schemaPrefix: 'rev_dal_projection',

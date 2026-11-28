@@ -112,6 +112,27 @@ or grouping columns are added implicitly. Use
 views continue to project hydrated models in JavaScript and do not reduce SQL
 result columns.
 
+### Selecting fields from to-one relations
+
+Use `selectRelated()` to select fields from the root model and its declared
+to-one relations. Declare a typed `target: () => RelatedModel` in the manifest
+to infer its persisted field names and types.
+
+```typescript
+const rows = await Notification.filterWhere({ recipientId })
+  .orderBy('id')
+  .limit(25)
+  .selectRelated({
+    fields: ['id', 'createdAt'],
+    relations: { actor: { fields: ['displayName'] } },
+  });
+```
+
+The root ordering and pagination apply to the projected result. Each requested
+relation is a plain object containing only its selected fields, or `null` if
+the left join has no match. Sensitive fields require `includeSensitive()` on
+the root or the `includeSensitive` list in the relevant relation selection.
+
 ### Composite chronological cursors
 
 For feeds whose timestamps can tie or have microseconds, pass a persisted,

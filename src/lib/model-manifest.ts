@@ -6,6 +6,7 @@ import type {
   ModelConstructor,
   ModelInstance,
   ModelViewDefinition,
+  PersistedModelData,
   VersionedModelConstructor,
   VersionedModelInstance,
 } from './model-types.js';
@@ -98,6 +99,16 @@ type InferRelationNames<Manifest extends ModelManifest> =
       : never
     : never;
 
+type InferToOneData<Manifest extends ModelManifest> = {
+  [Relation in NonNullable<Manifest['relations']>[number] as Relation extends {
+    name: infer Name extends string;
+    cardinality: 'one';
+    target: () => unknown;
+  }
+    ? Name
+    : never]: Relation extends { target: () => infer Target } ? PersistedModelData<Target> : never;
+};
+
 /**
  * Infer persisted data fields from the schema definition.
  */
@@ -158,7 +169,8 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       ManifestVirtualFields<Manifest>,
       VersionedModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
         ExtractInstanceMethods<Manifest>,
-      InferRelationNames<Manifest>
+      InferRelationNames<Manifest>,
+      InferToOneData<Manifest>
     > &
       ExtractStaticMethods<Manifest> &
       CreateFromRowStatic<Manifest>
@@ -167,7 +179,8 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       ManifestVirtualFields<Manifest>,
       ModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
         ExtractInstanceMethods<Manifest>,
-      InferRelationNames<Manifest>
+      InferRelationNames<Manifest>,
+      InferToOneData<Manifest>
     > &
       ExtractStaticMethods<Manifest> &
       CreateFromRowStatic<Manifest>;

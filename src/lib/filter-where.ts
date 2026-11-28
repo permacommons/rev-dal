@@ -23,6 +23,8 @@ import type {
   ModelInstance,
   NumericKeys,
   ProjectedQuery,
+  ProjectedRelations,
+  RelationProjection,
   RevisionDataRecord,
   SelectableData,
 } from './model-types.js';
@@ -531,6 +533,29 @@ class FilterWhereBuilder<
     this._ensureRevisionFilters();
     return this._builder._project(fields) as ProjectedQuery<
       Pick<SelectableData<TData, TInstance>, Fields[number]>
+    >;
+  }
+
+  selectRelated<
+    const Fields extends readonly Extract<keyof SelectableData<TData, TInstance>, string>[],
+    const Relations extends RelationProjection<Record<TRelations, JsonObject>>,
+  >(options: {
+    fields: Fields;
+    relations: Relations & Record<Exclude<keyof Relations, TRelations>, never>;
+  }): ProjectedQuery<
+    Pick<SelectableData<TData, TInstance>, Fields[number]> &
+      ProjectedRelations<Record<TRelations, JsonObject>, Relations>
+  > {
+    this._ensureRevisionFilters();
+    return this._builder._projectRelations(
+      options.fields,
+      options.relations as Record<
+        string,
+        { fields: readonly string[]; includeSensitive?: readonly string[] }
+      >
+    ) as ProjectedQuery<
+      Pick<SelectableData<TData, TInstance>, Fields[number]> &
+        ProjectedRelations<Record<TRelations, JsonObject>, Relations>
     >;
   }
 

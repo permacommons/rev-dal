@@ -320,7 +320,7 @@ export function initializeModel<
 
   for (const [name, fn] of Object.entries(staticMethods)) {
     if (typeof fn === 'function') {
-      runtimeModel[name as keyof typeof runtimeModel] = fn as unknown;
+      Object.assign(runtimeModel, { [name]: fn });
     }
   }
 
