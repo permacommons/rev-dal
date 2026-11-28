@@ -94,6 +94,17 @@ export interface DeleteOptions extends TransactionOptions {
   purge?: boolean;
 }
 
+export interface FilteredUpdateOptions<Field extends string, DataField extends string = Field>
+  extends TransactionOptions {
+  returning?: readonly Field[];
+  updateSensitive?: readonly DataField[];
+}
+
+export interface FilteredUpdateResult<Row> {
+  rowCount: number;
+  rows: Array<Readonly<Row>>;
+}
+
 export interface RevisionMetadata extends TransactionOptions {
   tags?: string[];
   date?: Date;
@@ -503,6 +514,10 @@ export interface FilterWhereQueryBuilder<
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options?: { aggregateField?: string }
   ): Promise<Map<string, number>>;
+  update<R extends Extract<keyof TData, string> = never>(
+    data: Partial<TData>,
+    options?: FilteredUpdateOptions<R, Extract<keyof TData, string>>
+  ): Promise<FilteredUpdateResult<Pick<TData, R>>>;
   delete(options?: DeleteOptions): Promise<number>;
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
   chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(

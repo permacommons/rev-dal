@@ -5,6 +5,8 @@ import type { ModelRuntime } from './model.js';
 import type {
   DataAccessLayer,
   DeleteOptions,
+  FilteredUpdateOptions,
+  FilteredUpdateResult,
   JsonObject,
   ModelConstructor,
   ModelInstance,
@@ -29,6 +31,10 @@ type SortDirection = 'ASC' | 'DESC';
  * contain it, so a joined column can never be mistaken for a main-table column.
  */
 const JOIN_ALIAS_SEPARATOR = '.';
+
+function quoteIdentifier(identifier: string): string {
+  return `"${identifier.replaceAll('"', '""')}"`;
+}
 
 /**
  * Validate a LIMIT/OFFSET value. Anything other than a non-negative safe
@@ -391,21 +397,10 @@ class QueryBuilder<
     ) {
       throw new TypeError('select() cannot be combined with getJoin() or groupBy().');
     }
-    const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
     const selected = [...new Set(fields)];
     const columns = selected.map(field => {
-      const definition = Object.hasOwn(this.modelClass.schema, field)
-        ? this.modelClass.schema[field]
-        : undefined;
-      if (!definition || definition.isVirtual) {
-        throw new TypeError(`select() requires a persisted model field; received '${field}'.`);
-      }
-      if (definition.isSensitive && !this._includeSensitive.includes(field)) {
-        throw new TypeError(`select('${field}') requires includeSensitive('${field}').`);
-      }
-      const column = this._resolveFieldName(field);
-      if (typeof column !== 'string') throw new TypeError('Invalid selected column.');
-      return `${this.tableName.split('.').map(quote).join('.')}.${quote(column)} AS ${quote(field)}`;
+      const column = this._returningColumn(field, 'select');
+      return `${this.tableName.split('.').map(quoteIdentifier).join('.')}.${column}`;
     });
 
     // Compile SQL now: later builder mutations, including nested predicate values,
@@ -439,6 +434,26 @@ class QueryBuilder<
         onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
       ) => run().then(onfulfilled, onrejected),
     });
+  }
+
+  _persistedField(field: string, operation: string) {
+    const definition = Object.hasOwn(this.modelClass.schema, field)
+      ? this.modelClass.schema[field]
+      : undefined;
+    if (!definition || definition.isVirtual) {
+      throw new TypeError(`${operation}() requires a persisted model field; received '${field}'.`);
+    }
+    const column = this._resolveFieldName(field);
+    if (typeof column !== 'string') throw new TypeError('Invalid persisted column.');
+    return { definition, column: quoteIdentifier(column) };
+  }
+
+  _returningColumn(field: string, operation: string): string {
+    const { definition, column } = this._persistedField(field, operation);
+    if (definition.isSensitive && !this._includeSensitive.includes(field)) {
+      throw new TypeError(`${operation}('${field}') requires includeSensitive('${field}').`);
+    }
+    return `${column} AS ${quoteIdentifier(field)}`;
   }
 
   /**
@@ -2178,6 +2193,54 @@ class QueryBuilder<
     }
 
     return { sql: `DELETE FROM ${this.tableName} WHERE ${where.sql}`, params: where.params };
+  }
+
+  async updateMatching(
+    data: Partial<TData>,
+    options: FilteredUpdateOptions<string> = {}
+  ): Promise<FilteredUpdateResult<Record<string, unknown>>> {
+    if (this._hasRevisionFields()) {
+      throw new Error('Filtered updates are not supported for revisioned models.');
+    }
+    if (
+      this._joins.length ||
+      Object.keys(this._complexJoins ?? {}).length ||
+      this._orderBy.length ||
+      this._groupBy.length ||
+      this._limit !== null ||
+      this._offset !== null ||
+      this._forUpdate
+    ) {
+      throw new Error('Filtered updates require an unpaginated root query without joins or locks.');
+    }
+    const where = this._buildWhereClause();
+    if (!where.sql) throw new Error('Filtered updates require an explicit WHERE predicate.');
+    const entries = Object.entries(data);
+    if (!entries.length) throw new TypeError('Filtered updates require at least one assignment.');
+    const transaction = options.transaction ?? this._transaction;
+    assertTransactionClient(transaction);
+    const params = [...where.params];
+    const assignments = entries.map(([field, value]) => {
+      const { definition, column } = this._persistedField(field, 'update');
+      if (definition.isSensitive && !options.updateSensitive?.includes(field)) {
+        throw new TypeError(`Updating sensitive field '${field}' requires updateSensitive.`);
+      }
+      if (value === undefined) throw new TypeError(`Assignment for '${field}' must be defined.`);
+      params.push(definition.validate(value, field));
+      return `${column} = $${params.length}`;
+    });
+    const returning = [...new Set(options.returning)].map(field =>
+      this._returningColumn(field, 'returning')
+    );
+    const sql =
+      `UPDATE ${this.tableName} SET ${assignments.join(', ')} WHERE ${where.sql}` +
+      (returning.length ? ` RETURNING ${returning.join(', ')}` : '');
+    try {
+      const result = await this.dal.query(sql, params, transaction);
+      return { rowCount: result.rowCount ?? 0, rows: result.rows.map(row => Object.freeze(row)) };
+    } catch (error) {
+      throw convertPostgreSQLError(error);
+    }
   }
 
   /**

@@ -124,6 +124,23 @@ To lock matching root rows until the transaction ends, chain `forUpdate()`
 or pass `forUpdate: true` to `get()` or `getAll()`. A locking read requires a
 client from an active transaction and works with projections.
 
+### Atomic filtered updates
+
+On non-revisioned models, chain `update(assignments, options)` after an explicit
+`filterWhere()` predicate. PostgreSQL checks the predicate and writes the literal
+values in one statement. The result contains `rowCount` and, if you specify
+`returning: ['field']`, plain rows with the selected fields.
+
+```typescript
+const claim = await ResetToken.filterWhere({ id, usedAt: null })
+  .update({ usedAt: new Date() }, { returning: ['userId'], transaction });
+```
+
+Field mappings and schema validators apply. List sensitive assignments in
+`updateSensitive` and opt into sensitive return fields with `includeSensitive()`.
+You can supply a transaction through the update options or `withTransaction()`.
+Updates operate on the root model and require an unpaginated query.
+
 ### Deleting records
 
 See [Revisions](revisions.md) for soft deletion and transaction behavior.

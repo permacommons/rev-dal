@@ -10,6 +10,8 @@ import type {
   ChronologicalFeedPage,
   DateKeys,
   DeleteOptions,
+  FilteredUpdateOptions,
+  FilteredUpdateResult,
   FilterWhereJoinSpec,
   FilterWhereLiteral,
   FilterWhereOperators,
@@ -800,6 +802,15 @@ class FilterWhereBuilder<
   }> {
     const amount = options.by ?? 1;
     return this.increment(field, { ...options, by: -Math.abs(amount) });
+  }
+
+  async update<R extends Extract<keyof TData, string> = never>(
+    data: Partial<TData>,
+    options?: FilteredUpdateOptions<R, Extract<keyof TData, string>>
+  ): Promise<FilteredUpdateResult<Pick<TData, R>>> {
+    return this._builder.updateMatching(data, options) as Promise<
+      FilteredUpdateResult<Pick<TData, R>>
+    >;
   }
 
   /**

@@ -121,6 +121,23 @@ test('honors sensitive update and return opt-ins', async () => {
   assert.equal(updated.secret, 'new');
 });
 
+test('filtered updates require independent sensitive write and return opt-ins', async () => {
+  const Model = fixture.models.overrides;
+  const { conflictFields } = options;
+  await Model.insertIfAbsent({ userKey: 'a', status: 'yes', secret: 'old' }, { conflictFields });
+  const query = Model.filterWhere({ userKey: 'a' });
+  await assert.rejects(query.update({ secret: 'new' }), /updateSensitive/);
+  const updateOptions = { updateSensitive: ['secret'], returning: ['secret'] };
+  await assert.rejects(query.update({ secret: 'new' }, updateOptions), /includeSensitive/);
+  assert.deepEqual(
+    await query.includeSensitive('secret').update({ secret: 'new' }, updateOptions),
+    {
+      rowCount: 1,
+      rows: [{ secret: 'new' }],
+    }
+  );
+});
+
 test('rejects unknown, virtual, missing and malformed fields and invalid values', async () => {
   const Model = fixture.models.overrides;
   for (const field of ['unknown', 'user_key', 'status) DO NOTHING; --', 'computed']) {

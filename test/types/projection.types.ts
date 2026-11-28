@@ -42,3 +42,9 @@ query.getJoin(true);
 const Plain = referenceModel({ ...manifest, hasRevisions: false } as const);
 // @ts-expect-error Revision metadata is only available on revisioned models
 Plain.filterWhere({}).select('_revID');
+const updated = Plain.filterWhere({ id: 'page' }).update({ body: 'new' }, { returning: ['id'] });
+type _updated = Expect<Equal<Awaited<typeof updated>['rows'][number], { readonly id: string }>>;
+// @ts-expect-error Assignment values must match their schema fields
+Plain.filterWhere({ id: 'page' }).update({ body: 42 });
+// @ts-expect-error Returning excludes virtual fields
+Plain.filterWhere({ id: 'page' }).update({ body: 'new' }, { returning: ['computed'] });

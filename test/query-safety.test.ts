@@ -375,6 +375,38 @@ test('a projected FOR UPDATE read holds its lock until commit', async () => {
   assert.equal((await model.get(id)).label, 'released');
 });
 
+test('concurrent filtered updates claim a row once and return only selected fields', async () => {
+  const model = fixture.models.labels;
+  const id = await insertLabel('pending', []);
+  const claim = (label: string) =>
+    model.filterWhere({ id, label: 'pending' }).update({ label }, { returning: ['label'] });
+  const results = await Promise.all([claim('first'), claim('second')]);
+  const winner = results.findIndex(result => result.rowCount === 1);
+  assert.notEqual(winner, -1);
+  assert.deepEqual(results[winner], {
+    rowCount: 1,
+    rows: [{ label: ['first', 'second'][winner] }],
+  });
+  assert.deepEqual(results[1 - winner], { rowCount: 0, rows: [] });
+});
+
+test('filtered updates require a predicate and participate in rollback', async () => {
+  const model = fixture.models.labels;
+  const id = await insertLabel('pending', []);
+  await assert.rejects(model.filterWhere({}).update({ label: 'unsafe' }), /explicit WHERE/);
+  await assert.rejects(
+    fixture.dal.transaction(async transaction => {
+      assert.deepEqual(
+        await model.filterWhere({ id }).update({ label: 'claimed' }, { transaction }),
+        { rowCount: 1, rows: [] }
+      );
+      throw new Error('rollback claim');
+    }),
+    /rollback claim/
+  );
+  assert.equal((await model.get(id)).label, 'pending');
+});
+
 test('hard deletes on revisioned models are refused without purge', async () => {
   const doc = (await createTestDocumentWithRevisions(Revisions, testUser, 3)) as RevisionDoc;
   const docId = doc.id;
