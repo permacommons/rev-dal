@@ -285,6 +285,15 @@ requires listing it in `updateSensitive`; sensitive fields are omitted from the
 returned instance unless listed in `includeSensitive`. Revisioned models reject
 upsert to preserve revision history. `save()` keeps its existing behavior.
 
+### Insert if absent
+
+On non-revisioned models, `insertIfAbsent(data, { conflictFields, transaction })`
+inserts a row and returns `true`. If a row conflicts on the specified unique
+key, the method returns `false` and leaves that row intact. Use persisted schema
+field names for the conflict target, including every field of a composite key.
+Conflict values must be non-null. Defaults and validation apply, and
+`transaction` is optional.
+
 ### Type Inference
 
 Manifests drive all type inference. With TypeScript's `strictNullChecks` enabled,

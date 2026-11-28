@@ -72,8 +72,11 @@ export interface SaveOptions extends TransactionOptions {
   updateSensitive?: string[];
 }
 
-export interface UpsertOptions<TData extends JsonObject> extends TransactionOptions {
+export interface InsertIfAbsentOptions<TData extends JsonObject> extends TransactionOptions {
   conflictFields: readonly (keyof TData & string)[];
+}
+
+export interface UpsertOptions<TData extends JsonObject> extends InsertIfAbsentOptions<TData> {
   updateFields: readonly (keyof TData & string)[];
   /** Sensitive schema fields explicitly allowed in the conflict update. */
   updateSensitive?: readonly (keyof TData & string)[];
@@ -526,6 +529,7 @@ export interface ModelConstructor<
   ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>;
   create(data: Partial<TData>, options?: JsonObject): Promise<TInstance>;
   upsert(data: Partial<TData>, options: UpsertOptions<TData>): Promise<TInstance>;
+  insertIfAbsent(data: Partial<TData>, options: InsertIfAbsentOptions<TData>): Promise<boolean>;
   update(id: string, data: Partial<TData>): Promise<TInstance>;
   delete(id: string, options?: DeleteOptions): Promise<boolean>;
 

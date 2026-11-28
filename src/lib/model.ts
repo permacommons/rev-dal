@@ -5,6 +5,7 @@ import { convertPostgreSQLError, DocumentNotFound, RevisionConflictError } from 
 import type {
   DataAccessLayer,
   DeleteOptions,
+  InsertIfAbsentOptions,
   JsonObject,
   ModelConstructor,
   ModelInstance,
@@ -86,6 +87,62 @@ type RevisionHandlerName = 'newRevision' | 'deleteAllRevisions';
 type RevisionHandlerMap<TInstance extends ModelInstanceCore<JsonObject, JsonObject>> = Partial<
   Record<RevisionHandlerName, (this: TInstance, ...args: unknown[]) => unknown>
 >;
+
+function quoteColumn(identifier: string): string {
+  return `"${identifier.replaceAll('"', '""')}"`;
+}
+
+function conflictInsert<TData extends JsonObject, TVirtual extends JsonObject>(
+  model: ModelRuntime<TData, TVirtual>,
+  data: Partial<TData>,
+  options: InsertIfAbsentOptions<TData>,
+  operation: string,
+  checkAdditionalFields?: (checkField: (field: string) => string) => void
+) {
+  assertTransactionClient(options.transaction);
+  if (Object.hasOwn(model.schema, '_revID')) {
+    throw new Error(`${operation} is not supported for revisioned models.`);
+  }
+  const checkField = (field: string): string => {
+    if (!Object.hasOwn(model.schema, field) || model.schema[field].isVirtual) {
+      throw new Error(
+        `Invalid persisted schema field '${field}' in ${operation === 'Upsert' ? 'upsert' : operation}.`
+      );
+    }
+    return model._getDbFieldName(field);
+  };
+  const { conflictFields } = options;
+  if (
+    !Array.isArray(conflictFields) ||
+    conflictFields.length === 0 ||
+    new Set(conflictFields).size !== conflictFields.length
+  ) {
+    throw new Error('conflictFields must be a non-empty array of distinct schema fields.');
+  }
+  const conflictColumns = conflictFields.map(field => quoteColumn(checkField(field)));
+  for (const field of Object.keys(data)) checkField(field);
+  checkAdditionalFields?.(checkField);
+  const instance = new model(data as Partial<TData & TVirtual>) as unknown as Model<
+    TData,
+    TVirtual
+  >;
+  instance._validate();
+  for (const field of conflictFields) {
+    if (instance.getValue(field) == null) {
+      throw new Error(`${operation} conflict field '${field}' requires a non-null value.`);
+    }
+  }
+  const fields = Object.keys(model.schema)
+    .filter(field => !model.schema[field].isVirtual)
+    .map(field => model._getDbFieldName(field))
+    .filter(field => instance._data[field] !== undefined);
+  return {
+    sql: `INSERT INTO ${model.tableName} (${fields.map(quoteColumn).join(', ')})
+         VALUES (${fields.map((_, index) => `$${index + 1}`).join(', ')})
+         ON CONFLICT (${conflictColumns.join(', ')})`,
+    values: fields.map(field => instance._data[field]),
+  };
+}
 
 /**
  * Base Model class for PostgreSQL DAL
@@ -931,63 +988,40 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     data: Partial<TData>,
     options: UpsertOptions<TData>
   ): Promise<ModelInstance<TData, TVirtual>> {
-    assertTransactionClient(options.transaction);
-    if (Object.hasOwn(this.schema, '_revID')) {
-      throw new Error('Upsert is not supported for revisioned models.');
-    }
-    const quote = (identifier: string): string => `"${identifier.replaceAll('"', '""')}"`;
-    const checkField = (field: string): string => {
-      if (!Object.hasOwn(this.schema, field) || this.schema[field].isVirtual) {
-        throw new Error(`Invalid persisted schema field '${field}' in upsert.`);
+    const insert = conflictInsert(this, data, options, 'Upsert', checkField => {
+      const { updateFields } = options;
+      if (
+        !Array.isArray(updateFields) ||
+        updateFields.length === 0 ||
+        new Set(updateFields).size !== updateFields.length
+      ) {
+        throw new Error('updateFields must be a non-empty array of distinct schema fields.');
       }
-      return this._getDbFieldName(field);
-    };
-    const checkList = (fields: readonly string[], name: string): void => {
-      if (!Array.isArray(fields) || fields.length === 0 || new Set(fields).size !== fields.length) {
-        throw new Error(`${name} must be a non-empty array of distinct schema fields.`);
+      for (const field of [
+        ...updateFields,
+        ...(options.updateSensitive ?? []),
+        ...(options.includeSensitive ?? []),
+      ]) {
+        checkField(field);
       }
-      for (const field of fields) checkField(field);
-    };
-    checkList(options.conflictFields, 'conflictFields');
-    checkList(options.updateFields, 'updateFields');
-    for (const field of Object.keys(data)) checkField(field);
-    for (const field of [...(options.updateSensitive ?? []), ...(options.includeSensitive ?? [])]) {
-      checkField(field);
-    }
-    for (const field of options.updateFields) {
-      if (!Object.hasOwn(data, field) || data[field] === undefined) {
-        throw new Error(`Upsert update field '${field}' requires an explicit insert value.`);
+      for (const field of updateFields) {
+        if (!Object.hasOwn(data, field) || data[field] === undefined) {
+          throw new Error(`Upsert update field '${field}' requires an explicit insert value.`);
+        }
+        if (this.schema[field].isSensitive && !options.updateSensitive?.includes(field)) {
+          throw new Error(`Upsert update of sensitive field '${field}' requires updateSensitive.`);
+        }
       }
-      if (this.schema[field].isSensitive && !options.updateSensitive?.includes(field)) {
-        throw new Error(`Upsert update of sensitive field '${field}' requires updateSensitive.`);
-      }
-    }
-    const instance = new this(data as Partial<TData & TVirtual>) as unknown as Model<
-      TData,
-      TVirtual
-    >;
-    instance._validate();
-    for (const field of options.conflictFields) {
-      if (instance.getValue(field) == null) {
-        throw new Error(`Upsert conflict field '${field}' requires a non-null value.`);
-      }
-    }
-    const fields = Object.keys(this.schema)
-      .filter(field => !this.schema[field].isVirtual)
-      .map(field => checkField(field))
-      .filter(field => instance._data[field] !== undefined);
+    });
     const updates = options.updateFields.map(field => {
-      const column = quote(checkField(field));
+      const column = quoteColumn(this._getDbFieldName(field));
       return `${column} = EXCLUDED.${column}`;
     });
-    const returning = this.getColumnNames([...(options.includeSensitive ?? [])]).map(quote);
+    const returning = this.getColumnNames([...(options.includeSensitive ?? [])]).map(quoteColumn);
     try {
       const result = await this.dal.query(
-        `INSERT INTO ${this.tableName} (${fields.map(quote).join(', ')})
-         VALUES (${fields.map((_, index) => `$${index + 1}`).join(', ')})
-         ON CONFLICT (${options.conflictFields.map(field => quote(checkField(field))).join(', ')})
-         DO UPDATE SET ${updates.join(', ')} RETURNING ${returning.join(', ')}`,
-        fields.map(field => instance._data[field]),
+        `${insert.sql} DO UPDATE SET ${updates.join(', ')} RETURNING ${returning.join(', ')}`,
+        insert.values,
         options.transaction ?? null
       );
       const persisted = this._createInstance(result.rows[0]) as unknown as Model<TData, TVirtual>;
@@ -1000,6 +1034,28 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
       persisted._trackOriginalValues();
       persisted.generateVirtualValues();
       return persisted as unknown as ModelInstance<TData, TVirtual>;
+    } catch (error) {
+      throw convertPostgreSQLError(error);
+    }
+  }
+
+  /** Insert a non-revisioned row once, leaving a conflicting row intact. */
+  static async insertIfAbsent<
+    TData extends JsonObject = JsonObject,
+    TVirtual extends JsonObject = JsonObject,
+  >(
+    this: ModelRuntime<TData, TVirtual>,
+    data: Partial<TData>,
+    options: InsertIfAbsentOptions<TData>
+  ): Promise<boolean> {
+    const insert = conflictInsert(this, data, options, 'insertIfAbsent');
+    try {
+      const result = await this.dal.query(
+        `${insert.sql} DO NOTHING`,
+        insert.values,
+        options.transaction ?? null
+      );
+      return result.rowCount === 1;
     } catch (error) {
       throw convertPostgreSQLError(error);
     }
