@@ -546,6 +546,58 @@ test('model reads and projections see uncommitted writes on the supplied transac
   });
 });
 
+test('concurrent ordered claims skip held rows and return batches in selection order', async () => {
+  const model = fixture.models.labels;
+  const held = await insertLabel('01', ['pending']);
+  const pending: string[] = [];
+  for (const label of ['02', '03', '04', '05']) {
+    pending.push(await insertLabel(label, ['pending']));
+  }
+
+  const due = () => model.filterWhere({ tags: ['pending'] }).orderBy('label');
+  const claim = (direction: 'ASC' | 'DESC') =>
+    model
+      .filterWhere({ tags: ['pending'] })
+      .orderBy('label', direction)
+      .limit(2)
+      .forUpdate({ skipLocked: true })
+      .update({ label: 'processing', tags: ['claimed'] }, { returning: ['id', 'label'] });
+
+  await fixture.dal.transaction(async blocker => {
+    assert.equal((await due().withTransaction(blocker).limit(1).forUpdate().first())?.id, held);
+    await fixture.dal.transaction(async reader => {
+      await reader.query("SET LOCAL lock_timeout = '300ms'");
+      const next = await due()
+        .withTransaction(reader)
+        .forUpdate({ skipLocked: true })
+        .select('id')
+        .first();
+      assert.equal(next?.id, pending[0]);
+    });
+
+    const [asc, desc] = await Promise.all([claim('ASC'), claim('DESC')]);
+    assert.equal(asc.rowCount, 2);
+    assert.equal(desc.rowCount, 2);
+    assert.deepEqual(
+      asc.rows,
+      pending.slice(0, 2).map(id => ({ id, label: 'processing' }))
+    );
+    assert.deepEqual(
+      desc.rows,
+      pending
+        .slice(2)
+        .reverse()
+        .map(id => ({ id, label: 'processing' }))
+    );
+  });
+
+  const remaining = await due()
+    .limit(2)
+    .update({ tags: ['claimed'] });
+  assert.deepEqual(remaining, { rowCount: 1, rows: [] });
+  assert.equal(await due().count(), 0);
+});
+
 test('a projected FOR UPDATE read holds its lock until commit', async () => {
   const id = await insertLabel('locked', []);
   const model = fixture.models.labels;

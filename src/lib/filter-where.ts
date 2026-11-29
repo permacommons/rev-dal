@@ -28,6 +28,7 @@ import type {
   ModelInstance,
   NumericKeys,
   RevisionDataRecord,
+  RowLockOptions,
   SelectableData,
 } from './model-types.js';
 import QueryBuilder, {
@@ -209,8 +210,8 @@ class FilterWhereBuilder<
     return this;
   }
 
-  forUpdate(): this {
-    this._builder.forUpdate();
+  forUpdate(options?: RowLockOptions): this {
+    this._builder.forUpdate(options);
     return this;
   }
 

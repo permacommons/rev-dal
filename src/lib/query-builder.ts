@@ -15,11 +15,13 @@ import type {
   PersistedModelData,
   ProjectedQuery,
   RevisionFieldMap,
+  RowLockOptions,
   SelectableData,
   SelectableModelData,
 } from './model-types.js';
 import type { SqlTableReference } from './query/aliases.js';
 import { SqlAliases, sqlTableReference } from './query/aliases.js';
+import { buildClaimUpdate } from './query/claim-update.js';
 import { runCompositeFeed } from './query/feed.js';
 import type {
   CorrelationField,
@@ -277,6 +279,7 @@ class QueryBuilder<
   _complexJoins?: Record<string, ComplexJoinSpec>;
   _transaction?: QueryExecutor;
   _forUpdate = false;
+  _skipLocked = false;
 
   constructor(
     modelClass: QueryModel<TData, TVirtual, TInstance, TRelations>,
@@ -316,8 +319,10 @@ class QueryBuilder<
     return this;
   }
 
-  forUpdate(): this {
+  forUpdate({ skipLocked = false }: RowLockOptions = {}): this {
+    if (typeof skipLocked !== 'boolean') throw new TypeError('skipLocked must be a boolean.');
     this._forUpdate = true;
+    this._skipLocked = skipLocked;
     return this;
   }
 
@@ -1438,7 +1443,7 @@ class QueryBuilder<
     if (this._forUpdate) {
       if (!this._transaction) throw new TypeError('forUpdate() requires a transaction client.');
       const relation = quoteIdentifier(effectivePostgresIdentifier(this.tableName));
-      query += ` FOR UPDATE OF ${relation}`;
+      query += ` FOR UPDATE OF ${relation}${this._skipLocked ? ' SKIP LOCKED' : ''}`;
     }
 
     return { sql: query, params, inlineResults };
@@ -1546,13 +1551,17 @@ class QueryBuilder<
     if (
       this._joins.length ||
       Object.keys(this._complexJoins ?? {}).length ||
-      this._orderBy.length ||
       this._groupBy.length ||
-      this._limit !== null ||
-      this._offset !== null ||
-      this._forUpdate
+      this._offset !== null
     ) {
-      throw new Error('Filtered updates require an unpaginated root query without joins or locks.');
+      throw new Error('Filtered updates require a root query without joins, grouping, or offset.');
+    }
+    const limit = this._limit;
+    if (limit === null && (this._orderBy.length || this._forUpdate)) {
+      throw new Error('Filtered updates with ordering or locks require limit().');
+    }
+    if (limit !== null && !this._orderBy.length) {
+      throw new Error('Limited filtered updates require orderBy().');
     }
     const where = this._buildWhereClause();
     if (!where.sql) throw new Error('Filtered updates require an explicit WHERE predicate.');
@@ -1570,16 +1579,38 @@ class QueryBuilder<
       params.push(definition.validate(value, field));
       return `${columnReference(column, 'configured-identifier')} = $${params.length}`;
     });
+    const table = this._rootTableReference();
     const results = new SqlResultColumns();
-    const read = results.select(options.returning ?? [], field =>
-      this._readableColumn(field, 'returning')
-    );
+    const read = results.select(options.returning ?? [], field => {
+      const column = this._readableColumn(field, 'returning');
+      return limit === null ? column : table.qualify(column);
+    });
     const returning = results.sql;
-    const sql =
-      `UPDATE ${this.tableName} SET ${assignments.join(', ')} WHERE ${where.sql}` +
-      (returning.length ? ` RETURNING ${returning.join(', ')}` : '');
+    let sql: string;
+    if (limit === null) {
+      sql =
+        `UPDATE ${this.tableName} SET ${assignments.join(', ')} WHERE ${where.sql}` +
+        (returning.length ? ` RETURNING ${returning.join(', ')}` : '');
+    } else {
+      params.push(limit);
+      sql = buildClaimUpdate({
+        table,
+        lockTarget: quoteIdentifier(effectivePostgresIdentifier(this.tableName)),
+        where: where.sql,
+        orderBy: this._orderBy,
+        limitPlaceholder: `$${params.length}`,
+        skipLocked: this._skipLocked,
+        assignments,
+        returning: results,
+      });
+    }
     try {
-      const result = await this._query(sql, params, transaction);
+      // The claim's locks only need to last for this statement. An explicit
+      // transaction, if provided, still owns them until it ends.
+      const result =
+        limit === null
+          ? await this._query(sql, params, transaction)
+          : await this.dal.query(sql, params, transaction);
       return {
         rowCount: result.rowCount ?? 0,
         rows: result.rows.map(row => Object.freeze(read(row))),

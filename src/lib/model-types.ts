@@ -134,6 +134,11 @@ export interface RevisionActor {
   id: string;
 }
 
+export interface RowLockOptions {
+  /** Omit rows that another transaction has locked. */
+  skipLocked?: boolean;
+}
+
 export interface ReadOptions extends TransactionOptions {
   forUpdate?: boolean;
 }
@@ -411,7 +416,7 @@ export interface ModelQueryBuilder<
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
   withTransaction(transaction: PoolClient): this;
-  forUpdate(): this;
+  forUpdate(options?: RowLockOptions): this;
   includeSensitive(
     fields: string | string[]
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
@@ -714,7 +719,7 @@ export interface FilterWhereQueryBuilder<
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
   withTransaction(transaction: PoolClient): this;
-  forUpdate(): this;
+  forUpdate(options?: RowLockOptions): this;
   count(): Promise<number>;
   average(field: Extract<keyof TData, string>): Promise<number | null>;
   aggregateGrouped(

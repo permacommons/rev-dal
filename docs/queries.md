@@ -233,7 +233,8 @@ so the counter change commits or rolls back with the transaction.
 
 To lock matching root rows until the transaction ends, chain `forUpdate()`
 or pass `forUpdate: true` to `get()` or `getAll()`. A locking read requires a
-client from an active transaction and works with projections.
+client from an active transaction and works with projections. Chain
+`forUpdate({ skipLocked: true })` to omit rows another transaction holds.
 
 ### Atomic filtered updates
 
@@ -253,7 +254,24 @@ const claim = await ResetToken.filterWhere({ id, usedAt: null })
 Field mappings and schema validators apply. List sensitive assignments in
 `updateSensitive` and opt into sensitive return fields with `includeSensitive()`.
 You can supply a transaction through the update options or `withTransaction()`.
-Updates operate on the root model and require an unpaginated query.
+Updates operate on the root table. Pair `orderBy()` with `limit()` to select
+and update a batch in one statement. The statement locks the selected rows
+automatically. Add `forUpdate({ skipLocked: true })` to let competing workers
+take different batches without waiting on each other's row locks.
+
+```typescript
+const claim = await Job.filterWhere({ status: 'pending', availableAt: Job.ops.lte(now) })
+  .orderBy('availableAt')
+  .orderBy('id')
+  .limit(10)
+  .forUpdate({ skipLocked: true })
+  .update({ status: 'processing' }, { returning: ['id'] });
+```
+
+The returned rows follow the selection order before the update. Add a unique
+tie-breaker for deterministic ordering. A claim can run directly on the pool
+or participate in an explicit transaction. Joins, grouping, and offsets are
+unsupported for filtered updates.
 
 ### Deleting records
 
