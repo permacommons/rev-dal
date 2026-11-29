@@ -650,9 +650,13 @@ test('concurrent ordered claims skip held rows and return batches in selection o
   assert.equal(await due().count(), 0);
 });
 
-test('a waiting ordered claim updates the latest version when the row remains eligible', async () => {
+test('a waiting ordered claim retains the selected rows and their order after a sort key changes', async () => {
   const model = fixture.models.labels;
-  const id = await insertLabel('pending', []);
+  const first = await insertLabel('pending', []);
+  const second = await insertLabel('pending', []);
+  const third = await insertLabel('pending', []);
+  await fixture.dal.query(`UPDATE ${model.tableName} SET counter = 20 WHERE id = $1`, [second]);
+  await fixture.dal.query(`UPDATE ${model.tableName} SET counter = 25 WHERE id = $1`, [third]);
   await fixture.dal.transaction(async claimer => {
     await claimer.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     await claimer.query("SET LOCAL statement_timeout = '5s'");
@@ -661,11 +665,12 @@ test('a waiting ordered claim updates the latest version when the row remains el
     } = await claimer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
     let claim: Promise<unknown> | undefined;
     await fixture.dal.transaction(async blocker => {
-      await blocker.query(`UPDATE ${model.tableName} SET counter = 11 WHERE id = $1`, [id]);
+      await blocker.query(`UPDATE ${model.tableName} SET counter = 30 WHERE id = $1`, [first]);
       claim = model
         .filterWhere({ label: 'pending' })
+        .orderBy('counter')
         .orderBy('id')
-        .limit(1)
+        .limit(2)
         .update({ label: 'claimed' }, { transaction: claimer, returning: ['id', 'counter'] });
       // The claim may reject before the blocker commits if this test fails.
       void claim.catch(() => undefined);
@@ -681,7 +686,13 @@ test('a waiting ordered claim updates the latest version when the row remains el
       }
       assert.fail('The claim did not wait on the blocker');
     });
-    assert.deepEqual(await claim, { rowCount: 1, rows: [{ id, counter: 11 }] });
+    assert.deepEqual(await claim, {
+      rowCount: 2,
+      rows: [
+        { id: first, counter: 30 },
+        { id: second, counter: 20 },
+      ],
+    });
   });
 });
 

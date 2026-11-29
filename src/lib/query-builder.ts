@@ -83,8 +83,10 @@ import { compileProjection, project, projectRelations } from './query/projection
 import { debug } from './runtime.js';
 import {
   columnReference,
+  configuredIdentifierParts,
   effectivePostgresIdentifier,
   isConfiguredIdentifier,
+  postgresIdentifierParts,
   quoteIdentifier,
   renderParameterCast,
 } from './sql-identifiers.js';
@@ -605,7 +607,10 @@ class QueryBuilder<
           if (typeof field !== 'string')
             throw new TypeError('distinctOn() requires model field names.');
           if (field.includes('.') && !Object.hasOwn(this.modelClass.schema, field)) {
-            const expression = this._relatedOrderColumn(field);
+            const [relation, relatedField, ...extra] = field.split('.');
+            const expression = extra.length
+              ? undefined
+              : this._relatedOrderColumn(relation, relatedField);
             if (!expression) {
               throw new TypeError(
                 `distinctOn() requires a persisted field on a to-one relation; received '${field}'.`
@@ -664,11 +669,11 @@ class QueryBuilder<
     }
   }
 
-  _relatedOrderColumn(path: string): string | undefined {
-    const [relation, field, ...extra] = path.split('.');
-    if (!field || extra.length || !this.modelClass.getRelation?.(relation)) return undefined;
-
-    const join = this._getJoinInfo(relation);
+  _relatedOrderColumn(
+    relation: string,
+    field: string,
+    join = this._getJoinInfo(relation)
+  ): string | undefined {
     if (join?.cardinality !== 'one') return undefined;
     const target = this._getRelatedModel(relation, join);
     if (!target || !Object.hasOwn(target.schema, field) || target.schema[field].isVirtual) {
@@ -693,24 +698,41 @@ class QueryBuilder<
     const normalizedDirection = normalizeSortDirection(direction);
     let expression = field;
     if (typeof field === 'string') {
-      const related = field.includes('.') ? this._relatedOrderColumn(field) : undefined;
-      if (related) {
-        expression = related;
-      } else if (isConfiguredIdentifier(field)) {
-        const column = this._resolveFieldName(field);
-        expression = columnReference(
-          String(column),
-          'configured-sql',
-          this._rootTableReference().sql
-        );
+      if (isConfiguredIdentifier(field)) {
+        expression = this._rootOrderColumn(field);
       } else if (!field.includes('(')) {
-        const { table, column } = this._splitFieldReference(field);
-        const resolvedColumn = this._resolvePredicateColumn(table || null, column);
-        expression = table ? `${table}.${resolvedColumn}` : resolvedColumn;
+        const parts = configuredIdentifierParts(field);
+        if (parts && this._isRootOrderReference(parts.slice(0, -1))) {
+          expression = this._rootOrderColumn(parts.at(-1)!);
+        } else {
+          const related =
+            parts?.length === 2 && this.modelClass.getRelation?.(parts[0])
+              ? this._relatedOrderColumn(parts[0], parts[1])
+              : undefined;
+          if (related) {
+            expression = related;
+          } else {
+            const { table, column } = this._splitFieldReference(field);
+            const resolvedColumn = this._resolvePredicateColumn(table || null, column);
+            expression = table ? `${table}.${resolvedColumn}` : resolvedColumn;
+          }
+        }
       }
     }
     this._orderBy.push(`${expression} ${normalizedDirection}`);
     return this;
+  }
+
+  _rootOrderColumn(field: string): string {
+    return this._rootTableReference().qualify(String(this._resolveFieldName(field)));
+  }
+
+  _isRootOrderReference(reference: readonly string[]): boolean {
+    if (!reference.length) return false;
+    const root = postgresIdentifierParts(this.tableName);
+    const parts = postgresIdentifierParts(reference.join('.'));
+    if (parts.length === 1) return parts[0] === root.at(-1);
+    return parts.length === root.length && parts.every((part, index) => part === root[index]);
   }
 
   orderByRelation(relationName: string, field: string, direction: SortDirection = 'ASC') {
@@ -721,6 +743,13 @@ class QueryBuilder<
       return this;
     }
 
+    const related = this._relatedOrderColumn(relationName, field, joinInfo);
+    if (related) {
+      this._orderBy.push(`${related} ${normalizedDirection}`);
+      return this;
+    }
+
+    // Keep ordering by junction columns and unmodeled columns available.
     const joined = this._addSimpleJoin(relationName);
     const targetTable = joined?.junctionReference ?? joined?.reference;
     if (!targetTable) {

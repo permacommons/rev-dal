@@ -181,7 +181,7 @@ the root or the `includeSensitive` list in the relevant relation selection.
 ### Selecting the first row in each group
 
 Use `distinctOn(...fields)` to select one row per combination of persisted field
-values. Start `orderBy()` with the grouping fields, then add the sort order
+values. Start the ordering with the grouping fields, then add the sort order
 that picks a winner in each group. Finish with a unique field to break ties.
 Grouping fields can be omitted from the projection.
 
@@ -198,8 +198,11 @@ const latest = await ForumComment.filterWhere({})
 ```
 
 A declared to-one relation can supply a grouping field using `relation.field`
-in both `distinctOn()` and `orderBy()`. It uses a left join, so missing
-relations have a null grouping key. For revision history across documents, see
+in `distinctOn()`. Use the same path in `orderBy()` or pass the relation and
+field separately to `orderByRelation()`. If the relation name matches the root
+table name, `orderBy('table.field')` refers to the root and
+`orderByRelation()` targets the relation. The left join gives missing relations
+a null grouping key. For revision history across documents, see
 [selecting one revision per document](revisions.md#selecting-one-revision-per-document).
 
 ### Composite chronological cursors
@@ -293,8 +296,9 @@ const claim = await Job.filterWhere({ status: 'pending', availableAt: Job.ops.lt
   .update({ status: 'processing' }, { returning: ['id'] });
 ```
 
-The returned rows follow the selection order before the update. Add a unique
-tie-breaker for deterministic ordering. A claim can run directly on the pool
+The returned rows follow the locking query’s selection order, including when
+a concurrent write changes a sort key. Add a unique tie-breaker for
+deterministic ordering. A claim can run directly on the pool
 or participate in an explicit transaction. Joins, grouping, and offsets are
 unsupported for filtered updates.
 

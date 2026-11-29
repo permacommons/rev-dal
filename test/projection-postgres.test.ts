@@ -174,6 +174,7 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
         options: {
           relations: [
             { name: 'parent', targetTable: 'threads', sourceKey: 'parentId', cardinality: 'one' },
+            { name: 'threads', targetTable: 'threads', sourceKey: 'parentId', cardinality: 'one' },
           ],
         },
       },
@@ -214,10 +215,31 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
       ('1', 'a', 'c', '2026-01-01'), ('2', 'a', 'c', '2026-01-02'),
       ('3', 'b', 'a', '2026-01-02'), ('4', 'c', 'b', '2026-01-01')`);
 
+    for (const field of ['threads.id', '"threads"."id"', `${threads.tableName}.id`]) {
+      assert.deepEqual(await threads.filterWhere({}).orderBy(field, 'DESC').select('id'), [
+        { id: 'c' },
+        { id: 'b' },
+        { id: 'a' },
+      ]);
+    }
+    assert.deepEqual(
+      await threads.filterWhere({}).distinctOn('id').orderBy('"threads"."id"', 'DESC').select('id'),
+      [{ id: 'c' }, { id: 'b' }, { id: 'a' }]
+    );
+    assert.deepEqual(
+      await comments
+        .filterWhere({})
+        .distinctOn('thread.id')
+        .orderByRelation('thread', 'id')
+        .orderBy('id', 'DESC')
+        .select('id'),
+      [{ id: '2' }, { id: '3' }, { id: '4' }]
+    );
+
     const latest = comments
       .filterWhere({})
+      .orderByRelation('thread', 'categoryId')
       .distinctOn('thread.categoryId')
-      .orderBy('thread.categoryId')
       .orderBy('createdAt', 'DESC')
       .orderBy('id', 'DESC');
     assert.deepEqual(await latest.select('id'), [{ id: '3' }, { id: '4' }]);
@@ -235,13 +257,13 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
     assert.deepEqual(
       await threads
         .filterWhere({})
-        .getJoin({ parent: true })
-        .distinctOn('parent.categoryId')
-        .orderBy('parent.categoryId')
-        .whereRelated('parent', 'id', 'c')
+        .getJoin({ threads: true })
+        .distinctOn('threads.categoryId')
+        .orderByRelation('threads', 'categoryId')
+        .whereRelated('threads', 'id', 'c')
         .orderBy('id')
-        .selectRelated({ fields: ['id'], relations: { parent: { fields: ['categoryId'] } } }),
-      [{ id: 'a', parent: { categoryId: 'support' } }]
+        .selectRelated({ fields: ['id'], relations: { threads: { fields: ['categoryId'] } } }),
+      [{ id: 'a', threads: { categoryId: 'support' } }]
     );
     assert.deepEqual(
       await comments
