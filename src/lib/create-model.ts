@@ -1,5 +1,9 @@
 import { createFilterWhereStatics } from './filter-where.js';
-import { getRegisteredModel, registerModelHandle } from './model-handle.js';
+import {
+  getModelHandleTableName,
+  getRegisteredModel,
+  registerModelHandle,
+} from './model-handle.js';
 import type { InitializeModelOptions } from './model-initializer.js';
 import { initializeModel } from './model-initializer.js';
 import type {
@@ -68,24 +72,16 @@ function initializeFromManifest<Manifest extends ModelManifest>(
     ? manifest.relations.map(relation => {
         const { target, ...rest } = relation;
 
-        // If target is a function, call it to get the model reference and extract tableName
-        if (typeof target === 'function') {
-          try {
-            const targetModel = target() as { tableName?: string } | null | undefined;
-            if (targetModel && typeof targetModel.tableName === 'string') {
-              // Use resolved tableName, but don't override explicit targetTable
-              return {
-                ...rest,
-                targetTable: rest.targetTable ?? targetModel.tableName,
-              };
-            }
-          } catch {
-            // Target resolution failed - model may not be registered yet
-            // Fall back to explicit targetTable if provided
-          }
-        }
+        if (rest.targetTable != null || typeof target !== 'function') return rest;
 
-        return rest;
+        const targetModel = target() as { tableName?: unknown } | null | undefined;
+        const targetTable = getModelHandleTableName(targetModel) ?? targetModel?.tableName;
+        if (typeof targetTable !== 'string' || !targetTable) {
+          throw new TypeError(
+            `Relation '${rest.name}' target() must return a model with a table name.`
+          );
+        }
+        return { ...rest, targetTable };
       })
     : null;
 

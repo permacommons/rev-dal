@@ -212,6 +212,10 @@ interface RelationDefinition {
 }
 ```
 
+A `target()` callback can return a handle from `referenceModel()` or
+`defineModel()`. The source manifest can initialize before the target model is
+registered. When supplied, `targetTable` provides the table name directly.
+
 Example with a many-to-many relation:
 
 ```ts
