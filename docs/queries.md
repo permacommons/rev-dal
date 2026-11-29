@@ -697,7 +697,7 @@ builder does not model:
 
 `dal.query()` runs the statement as written, on the same connection pool and
 transaction clients as builder queries, and logs it on the same debug
-channels (see [Debug Logger](models.md#debug-logger)). It applies none of the
+channels, without a call label (see [Debug Logger](models.md#debug-logger)). It applies none of the
 builder's guarantees, so the query must handle them itself:
 
 - **Revision guards.** Add `_old_rev_of IS NULL AND _rev_deleted = false` for

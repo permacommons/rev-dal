@@ -13,6 +13,7 @@ import type {
   ModelConstructor,
 } from './model-types.js';
 import type { PostgresConfig } from './postgres-config.js';
+import { queryCallPrefix } from './query/call-context.js';
 import revision from './revision.js';
 import { debug } from './runtime.js';
 import types from './type.js';
@@ -202,7 +203,13 @@ class DataAccessLayer implements DataAccessLayerContract {
       const result = await queryClient.query<TRecord>(text, params);
       const duration = Date.now() - start;
 
-      debug.db(`Query executed in ${duration}ms: ${text.substring(0, 100)}...`);
+      const prefix = queryCallPrefix();
+      debug.db(`${prefix}Query executed in ${duration}ms: ${text.substring(0, 100)}...`);
+      if (debug.sqlEnabled()) {
+        debug.sql(
+          `${prefix}Query executed in ${duration}ms with params ${describeQueryParams(params)}:\n${text}`
+        );
+      }
       return result;
     } catch (error) {
       // Attach the SQL text (values are bound separately) but never the
@@ -210,9 +217,10 @@ class DataAccessLayer implements DataAccessLayerContract {
       if (typeof error === 'object' && error) {
         (error as JsonObject).query = text;
       }
-      debug.error(`Query error: ${(error as Error).message}`);
-      debug.error(`Query text: ${text}`);
-      debug.error(`Query params: ${describeQueryParams(params)}`);
+      const prefix = queryCallPrefix();
+      debug.error(`${prefix}Query error: ${(error as Error).message}`);
+      debug.error(`${prefix}Query text: ${text}`);
+      debug.error(`${prefix}Query params: ${describeQueryParams(params)}`);
       throw error;
     }
   }

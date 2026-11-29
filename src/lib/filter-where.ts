@@ -11,6 +11,7 @@ import type {
   ManifestVirtualFields,
   ModelManifest,
 } from './model-manifest.js';
+import { getRegisteredModelKey } from './model-registry.js';
 import type {
   ChronologicalFeedOptions,
   ChronologicalFeedPage,
@@ -27,6 +28,7 @@ import type {
   ModelConstructor,
   ModelInstance,
   NumericKeys,
+  ProjectedQuery,
   RelationOrderOptions,
   RevisionDataRecord,
   RevisionPerDocumentOptions,
@@ -34,6 +36,7 @@ import type {
   SelectableData,
   SqlStatement,
 } from './model-types.js';
+import { withQueryCall } from './query/call-context.js';
 import { collectStatement, type StatementCapture } from './query/capture.js';
 import QueryBuilder, {
   type ModelCorrelationOptions,
@@ -224,14 +227,42 @@ class FilterWhereBuilder<
     ...fields
   ) => {
     this._ensureRevisionFilters();
-    return this._builder._project(fields) as never;
+    return this._labelProjection('select', this._builder._project(fields)) as never;
   };
 
   selectRelated: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['selectRelated'] =
     options => {
       this._ensureRevisionFilters();
-      return this._builder._projectRelations(options.fields, options.relations) as never;
+      return this._labelProjection(
+        'selectRelated',
+        this._builder._projectRelations(options.fields, options.relations)
+      ) as never;
     };
+
+  /**
+   * Run `execute` as one labeled call, so every statement it sends is logged
+   * with the same call ID and a label naming the model and method. Async, so
+   * errors thrown while preparing the statement still reject the promise.
+   */
+  private async _call<T>(method: string, execute: () => Promise<T>): Promise<T> {
+    const model = getRegisteredModelKey(this._builder.modelClass) ?? this._builder.tableName;
+    return withQueryCall(`${model}.${method}`, execute);
+  }
+
+  private _labelProjection<Row>(
+    method: string,
+    projected: ProjectedQuery<Row>
+  ): ProjectedQuery<Row> {
+    const run = () => this._call(method, () => projected.run());
+    return Object.freeze({
+      run,
+      first: () => this._call(method, () => projected.first()),
+      then: <TResult1 = Readonly<Row>[], TResult2 = never>(
+        onFulfilled?: ((value: Readonly<Row>[]) => TResult1 | PromiseLike<TResult1>) | null,
+        onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+      ) => run().then(onFulfilled, onRejected),
+    });
+  }
 
   /**
    * Get all revisions of a document (current + archived) ordered by revision date.
@@ -331,10 +362,11 @@ class FilterWhereBuilder<
     return this;
   }
 
-  async sample(count = 1): Promise<TInstance[]> {
-    this._ensureRevisionFilters();
-    const results = await this._builder.sample(count);
-    return results;
+  sample(count = 1): Promise<TInstance[]> {
+    return this._call('sample', () => {
+      this._ensureRevisionFilters();
+      return this._builder.sample(count);
+    });
   }
 
   offset(count: number): this {
@@ -347,13 +379,19 @@ class FilterWhereBuilder<
    *
    * @param options Cursor pagination options.
    */
-  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: CompositeFeedOptions<TData, K>
   ): Promise<CompositeFeedPage<TInstance>>;
-  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;
-  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+    options: ChronologicalFeedOptions<TData, K> | CompositeFeedOptions<TData, K>
+  ): Promise<ChronologicalFeedPage<NonNullable<TData[K]> | CompositeFeedCursor, TInstance>> {
+    return this._call('chronologicalFeed', () => this._chronologicalFeed(options));
+  }
+
+  private async _chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K> | CompositeFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]> | CompositeFeedCursor, TInstance>> {
     this._builder._assertNoDistinctOn('chronologicalFeed');
@@ -448,31 +486,37 @@ class FilterWhereBuilder<
     return this;
   }
 
-  async run(): Promise<TInstance[]> {
-    this._ensureRevisionFilters();
-    const results = await this._builder.run();
-    return results;
+  run(): Promise<TInstance[]> {
+    return this._call('run', () => {
+      this._ensureRevisionFilters();
+      return this._builder.run();
+    });
   }
 
-  async first(): Promise<TInstance | null> {
-    this._ensureRevisionFilters();
-    const result = await this._builder.first();
-    return result ?? null;
+  first(): Promise<TInstance | null> {
+    return this._call('first', async () => {
+      this._ensureRevisionFilters();
+      return (await this._builder.first()) ?? null;
+    });
   }
 
-  async count(): Promise<number> {
-    this._ensureRevisionFilters();
-    return this._builder.count();
+  count(): Promise<number> {
+    return this._call('count', () => {
+      this._ensureRevisionFilters();
+      return this._builder.count();
+    });
   }
 
-  async average(field: Extract<keyof TData, string>): Promise<number | null> {
-    this._ensureRevisionFilters();
-    const dbField = this._builder._resolveFieldName(field);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError('FilterWhereBuilder.average requires a string column reference.');
-    }
-    return this._builder.average(dbField);
+  average(field: Extract<keyof TData, string>): Promise<number | null> {
+    return this._call('average', async () => {
+      this._ensureRevisionFilters();
+      const dbField = this._builder._resolveFieldName(field);
+      this._builder._assertResolvedField(dbField);
+      if (typeof dbField !== 'string') {
+        throw new TypeError('FilterWhereBuilder.average requires a string column reference.');
+      }
+      return this._builder.average(dbField);
+    });
   }
 
   groupBy(fields: string | string[]): this {
@@ -489,23 +533,25 @@ class FilterWhereBuilder<
     return this;
   }
 
-  async aggregateGrouped(
+  aggregateGrouped(
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options: { aggregateField?: string } = {}
   ): Promise<Map<string, number>> {
-    this._ensureRevisionFilters();
-    const resolvedOptions = { ...options };
-    if (options.aggregateField) {
-      const dbField = this._builder._resolveFieldName(options.aggregateField);
-      this._builder._assertResolvedField(dbField);
-      if (typeof dbField !== 'string') {
-        throw new TypeError(
-          'FilterWhereBuilder.aggregateGrouped requires a string column reference.'
-        );
+    return this._call('aggregateGrouped', async () => {
+      this._ensureRevisionFilters();
+      const resolvedOptions = { ...options };
+      if (options.aggregateField) {
+        const dbField = this._builder._resolveFieldName(options.aggregateField);
+        this._builder._assertResolvedField(dbField);
+        if (typeof dbField !== 'string') {
+          throw new TypeError(
+            'FilterWhereBuilder.aggregateGrouped requires a string column reference.'
+          );
+        }
+        resolvedOptions.aggregateField = dbField;
       }
-      resolvedOptions.aggregateField = dbField;
-    }
-    return this._builder.aggregateGrouped(func, resolvedOptions);
+      return this._builder.aggregateGrouped(func, resolvedOptions);
+    });
   }
 
   /**
@@ -514,21 +560,23 @@ class FilterWhereBuilder<
    * @param field Numeric model field to increment
    * @param options Configure the increment step and returned columns
    */
-  async increment<
+  increment<
     K extends Extract<NumericKeys<TData>, string>,
     R extends Extract<keyof TData, string> = K,
   >(
     field: K,
     options: { by?: number; returning?: R[] } = {}
   ): Promise<{ rowCount: number; rows: Array<Pick<TData, R>> }> {
-    this._ensureRevisionFilters();
-    const result = await (this._builder as QueryBuilder).increment(
-      field as string,
-      options.by ?? 1,
-      { returning: options.returning as string[] | undefined }
-    );
+    return this._call('increment', async () => {
+      this._ensureRevisionFilters();
+      const result = await (this._builder as QueryBuilder).increment(
+        field as string,
+        options.by ?? 1,
+        { returning: options.returning as string[] | undefined }
+      );
 
-    return result as { rowCount: number; rows: Array<Pick<TData, R>> };
+      return result as { rowCount: number; rows: Array<Pick<TData, R>> };
+    });
   }
 
   /**
@@ -537,7 +585,7 @@ class FilterWhereBuilder<
    * @param field Numeric model field to decrement
    * @param options Configure the decrement step and returned columns
    */
-  async decrement<
+  decrement<
     K extends Extract<NumericKeys<TData>, string>,
     R extends Extract<keyof TData, string> = K,
   >(
@@ -548,13 +596,15 @@ class FilterWhereBuilder<
     rows: Array<Pick<TData, R>>;
   }> {
     const amount = options.by ?? 1;
-    return this.increment(field, { ...options, by: -Math.abs(amount) });
+    return this._call('decrement', () =>
+      this.increment(field, { ...options, by: -Math.abs(amount) })
+    );
   }
 
   update: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['update'] = (
     data,
     options
-  ) => this._builder.updateMatching(data, options) as never;
+  ) => this._call('update', () => this._builder.updateMatching(data, options)) as never;
 
   /**
    * Delete rows matching the current predicates. Models with revision tracking
@@ -563,9 +613,11 @@ class FilterWhereBuilder<
    *
    * @param options Delete options
    */
-  async delete(options: DeleteOptions = {}): Promise<number> {
-    this._ensureRevisionFilters();
-    return this._builder.delete(options);
+  delete(options: DeleteOptions = {}): Promise<number> {
+    return this._call('delete', () => {
+      this._ensureRevisionFilters();
+      return this._builder.delete(options);
+    });
   }
 
   /**
@@ -575,9 +627,11 @@ class FilterWhereBuilder<
    * @param id Record ID
    * @param options Delete options
    */
-  async deleteById(id: string, options: DeleteOptions = {}): Promise<number> {
-    this._builder._addWhereCondition('id', '=', id);
-    return this.delete(options);
+  deleteById(id: string, options: DeleteOptions = {}): Promise<number> {
+    return this._call('deleteById', () => {
+      this._builder._addWhereCondition('id', '=', id);
+      return this.delete(options);
+    });
   }
 
   /**

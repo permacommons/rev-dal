@@ -432,7 +432,51 @@ The manifest exports a typed reference function that returns a lazy proxy. The a
 ## Debug Logger
 
 `setDebugLogger` wires DAL logs into your app's logging system. The logger must
-expose `db` and `error` functions; any additional arguments are ignored.
+expose `db` and `error` functions and may expose `sql`. For example, with the
+`debug` package:
+
+```ts
+import createDebug from 'debug';
+import { setDebugLogger } from 'rev-dal';
+
+setDebugLogger({
+  db: createDebug('app:db'),
+  error: createDebug('app:error'),
+  sql: createDebug('app:db:sql'),
+});
+```
+
+- **`db`** receives connection and migration messages and one short line per
+  successful statement: its duration and the first 100 characters of its text.
+- **`sql`** receives the full text of each successful statement and a
+  description of its parameters, such as `2 (string, date)`. rev-dal formats
+  these messages only when `sql` is present and, if it has an `enabled`
+  property as `debug` loggers do, when that is true. Leaving it out, or
+  disabled, costs nothing.
+- **`error`** receives a failed statement's error, full text and parameter
+  description.
+
+Parameter values are never logged on any channel, since they can include
+password hashes, tokens and personal data.
+
+Statements sent by a query builder call are prefixed with a label naming the
+model and method, and an ID shared by every statement of that call:
+
+```
+[notifications.chronologicalFeed #4f] Query executed in 2ms: SELECT ...
+```
+
+One call can send several statements: internal checks, the main statement, and
+batch relation loads. Matching IDs group them even when concurrent requests
+interleave. The ID is unique within the process; it is not meant to correlate
+across processes. Labels cover the `filterWhere()` terminal methods (`run()`,
+awaiting the query, `first()`, `count()`, `average()`, `aggregateGrouped()`,
+`increment()`, `decrement()`, `update()`, `delete()`, `deleteById()`,
+`chronologicalFeed()`, `sample()`) and projections from `select()` and
+`selectRelated()`. Statements run through `dal.query()` directly, or sent
+directly by model methods such as `get()` and `save()`, are not labeled.
+Revision helpers that query through `filterWhere()` carry the label of the
+builder method they use, such as `pages.first`.
 
 ## SQL Grants Script
 

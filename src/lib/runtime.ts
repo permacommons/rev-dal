@@ -6,6 +6,12 @@ export interface DalLanguageProvider {
 export interface DalDebugLogger {
   db: (...args: unknown[]) => void;
   error: (...args: unknown[]) => void;
+  /**
+   * Optional verbose channel that receives the full text of each successful
+   * statement. Messages are only formatted when this function is present and,
+   * if it has an `enabled` property (as `debug` loggers do), when that is true.
+   */
+  sql?: ((...args: unknown[]) => void) & { enabled?: boolean };
 }
 
 const DEFAULT_SUPPORTED_LOCALES = [
@@ -143,6 +149,14 @@ export const debug = {
   },
   error: (...args: unknown[]) => {
     debugLogger.error(...args);
+  },
+  /** Whether the verbose SQL channel will log; check before formatting. */
+  sqlEnabled: (): boolean => {
+    const { sql } = debugLogger;
+    return typeof sql === 'function' && sql.enabled !== false;
+  },
+  sql: (...args: unknown[]) => {
+    debugLogger.sql?.(...args);
   },
 };
 
