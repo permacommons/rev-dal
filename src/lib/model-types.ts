@@ -175,7 +175,7 @@ export interface ModelInstanceCore<TData extends JsonObject, TVirtual extends Js
 
 /**
  * Concrete instance shape exported to application code. Combines the stored
- * fields inferred from the manifest (`TData`), any virtual/computed fields
+ * fields inferred from the manifest (`TData`), any virtual fields
  * (`TVirtual`), and the shared DAL behaviours defined in
  * {@link ModelInstanceCore}.
  */

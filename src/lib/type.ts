@@ -430,7 +430,9 @@ export class ObjectType<TValue = unknown, TRequired extends boolean = false> ext
 }
 
 /**
- * Virtual/computed field type definition.
+ * Virtual field type definition. Virtual fields are not stored; their values
+ * are computed in JavaScript by their `default()` function when an instance is
+ * created or saved.
  */
 export class VirtualType<TValue = unknown, TRequired extends boolean = false> extends Type<
   TValue,
