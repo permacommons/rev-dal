@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test, { after, before, beforeEach } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { createFilterWhereStatics } from '../src/lib/filter-where.js';
 import { referenceModel } from '../src/lib/model-handle.js';
@@ -112,6 +113,10 @@ before(async () => {
         name: 'ChangeLog',
         create: (tableName: string) => `CREATE TABLE ${tableName} (id TEXT PRIMARY KEY)`,
       },
+      {
+        name: 'claim_keys',
+        create: (tableName: string) => `CREATE TABLE ${tableName} (id TEXT, label TEXT)`,
+      },
     ],
     modelDefs: [
       ...getTestModelDefinitions(),
@@ -135,6 +140,11 @@ before(async () => {
         schema: { id: types.string().uuid(4), labelId: types.string().uuid(4) },
       },
       { name: 'ChangeLog', hasRevisions: false, schema: { id: types.string() } },
+      {
+        name: 'claim_keys',
+        hasRevisions: false,
+        schema: { id: types.string(), label: types.string() },
+      },
     ],
   });
   Labels = fixture.models.labels as unknown as LabelModel;
@@ -149,7 +159,14 @@ before(async () => {
 });
 
 beforeEach(async () => {
-  await fixture.cleanupTables(['labels', 'label_children', 'revisions', 'users', 'ChangeLog']);
+  await fixture.cleanupTables([
+    'labels',
+    'label_children',
+    'revisions',
+    'users',
+    'ChangeLog',
+    'claim_keys',
+  ]);
 });
 
 after(async () => {
@@ -334,6 +351,57 @@ test('whereExists uses the same configured mixed-case root table reference as FR
   assert.equal(rows.length, 1);
 });
 
+test('revisionPerDocument selects earliest and latest revisions across full document history', async () => {
+  const pages = fixture.models.revisions;
+  const document = randomUUID();
+  const other = randomUUID();
+  const archived = randomUUID();
+  const tied = randomUUID();
+  await fixture.dal.query(
+    `INSERT INTO ${pages.tableName} (id, title, _rev_user, _rev_date, _rev_id, _old_rev_of, _rev_deleted)
+     VALUES ($1, 'current', $5, '2026-01-02', gen_random_uuid(), NULL, true),
+            ($2, 'other', $5, '2026-01-01', gen_random_uuid(), NULL, false),
+            ($3, 'original', $5, '2026-01-01', '00000000-0000-4000-8000-000000000001', $1, false),
+            ($4, 'tied', $5, '2026-01-01', '00000000-0000-4000-8000-000000000002', $1, false)`,
+    [document, other, archived, tied, testUser.id]
+  );
+
+  const query = pages.filterWhere({});
+  assert.deepEqual(await query.select('id'), [{ id: other }]);
+  assert.deepEqual(
+    await query.revisionPerDocument({ documentIds: [document] }).select('id', '_oldRevOf', 'title'),
+    [{ id: archived, _oldRevOf: document, title: 'original' }]
+  );
+
+  const latest = await pages
+    .filterWhere({})
+    .revisionPerDocument({ order: 'last' })
+    .select('id', 'title');
+  assert.deepEqual(
+    new Map(latest.map(row => [row.id, row.title])),
+    new Map([
+      [document, 'current'],
+      [other, 'other'],
+    ])
+  );
+  assert.deepEqual(
+    await pages
+      .filterWhere({})
+      .revisionData({ _revDeleted: false })
+      .revisionPerDocument({ order: 'last', documentIds: [document] })
+      .select('id'),
+    [{ id: tied }]
+  );
+  assert.deepEqual(
+    await pages.filterWhere({}).revisionPerDocument({ documentIds: [] }).select('id'),
+    []
+  );
+  assert.throws(
+    () => fixture.models.labels.filterWhere({}).revisionPerDocument(),
+    /revisioned model/
+  );
+});
+
 test('composite chronological feed traverses timestamp ties and microseconds in both directions', async () => {
   const table = fixture.getTableName('labels');
   await fixture.dal.query(`
@@ -359,6 +427,8 @@ test('composite chronological feed traverses timestamp ties and microseconds in 
       assert.equal(page.rows.length, 1);
       labels.push(page.rows[0].label);
       assert.equal(page.hasMore, i < 3);
+      assert.equal(page.lastCursor?.tieBreaker, page.rows[0].id);
+      if (page.hasMore) assert.deepEqual(page.lastCursor, page.nextCursor);
       cursor = page.nextCursor;
       if (i < 3) assert.match(cursor?.timestamp ?? '', /\.12345[678]/);
     }
@@ -366,6 +436,38 @@ test('composite chronological feed traverses timestamp ties and microseconds in 
     assert.deepEqual(labels, direction === 'ASC' ? expected : expected.reverse());
     assert.equal(cursor, undefined);
   }
+});
+
+test('a composite feed can resume a partial final page without repeating its last row', async () => {
+  const table = fixture.getTableName('labels');
+  await fixture.dal.query(
+    `INSERT INTO ${table} (label, created_at) VALUES ('original', '2026-01-01 00:00:00.123456Z')`
+  );
+  const read = (cursor?: CompositeFeedCursor) =>
+    fixture.models.labels.filterWhere({}).chronologicalFeed({
+      cursorField: 'createdAt',
+      tieBreaker: 'id',
+      direction: 'ASC',
+      limit: 5,
+      cursor,
+    });
+
+  const final = await read();
+  assert.equal(final.hasMore, false);
+  assert.equal(final.nextCursor, undefined);
+  assert.match(final.lastCursor?.timestamp ?? '', /\.123456/);
+  const empty = await read(final.lastCursor);
+  assert.deepEqual(empty.rows, []);
+  assert.equal(empty.lastCursor, undefined);
+
+  await fixture.dal.query(
+    `INSERT INTO ${table} (label, created_at) VALUES ('new', '2026-01-01 00:00:00.123457Z')`
+  );
+  const resumed = await read(final.lastCursor);
+  assert.deepEqual(
+    resumed.rows.map(row => row.label),
+    ['new']
+  );
 });
 
 test('composite feeds reject to-many joins that duplicate root rows', async () => {
@@ -510,6 +612,139 @@ test('model reads and projections see uncommitted writes on the supplied transac
     assert.equal((await query)[0].id, id);
     assert.deepEqual(await query.select('label').first(), { label: 'after' });
   });
+});
+
+test('concurrent ordered claims skip held rows and return batches in selection order', async () => {
+  const model = fixture.models.labels;
+  const held = await insertLabel('01', ['pending']);
+  const pending: string[] = [];
+  for (const label of ['02', '03', '04', '05']) {
+    pending.push(await insertLabel(label, ['pending']));
+  }
+
+  const due = () => model.filterWhere({ tags: ['pending'] }).orderBy('label');
+  const claim = (direction: 'ASC' | 'DESC') =>
+    model
+      .filterWhere({ tags: ['pending'] })
+      .orderBy('label', direction)
+      .limit(2)
+      .forUpdate({ skipLocked: true })
+      .update({ label: 'processing', tags: ['claimed'] }, { returning: ['id', 'label'] });
+
+  await fixture.dal.transaction(async blocker => {
+    assert.equal((await due().withTransaction(blocker).limit(1).forUpdate().first())?.id, held);
+    await fixture.dal.transaction(async reader => {
+      await reader.query("SET LOCAL lock_timeout = '300ms'");
+      const next = await due()
+        .withTransaction(reader)
+        .forUpdate({ skipLocked: true })
+        .select('id')
+        .first();
+      assert.equal(next?.id, pending[0]);
+    });
+
+    const [asc, desc] = await Promise.all([claim('ASC'), claim('DESC')]);
+    assert.equal(asc.rowCount, 2);
+    assert.equal(desc.rowCount, 2);
+    assert.deepEqual(
+      asc.rows,
+      pending.slice(0, 2).map(id => ({ id, label: 'processing' }))
+    );
+    assert.deepEqual(
+      desc.rows,
+      pending
+        .slice(2)
+        .reverse()
+        .map(id => ({ id, label: 'processing' }))
+    );
+  });
+
+  const remaining = await due()
+    .limit(2)
+    .update({ tags: ['claimed'] });
+  assert.deepEqual(remaining, { rowCount: 1, rows: [] });
+  assert.equal(await due().count(), 0);
+});
+
+test('a waiting ordered claim retains the selected rows and their order after a sort key changes', async () => {
+  const model = fixture.models.labels;
+  const first = await insertLabel('pending', []);
+  const second = await insertLabel('pending', []);
+  const third = await insertLabel('pending', []);
+  await fixture.dal.query(`UPDATE ${model.tableName} SET counter = 20 WHERE id = $1`, [second]);
+  await fixture.dal.query(`UPDATE ${model.tableName} SET counter = 25 WHERE id = $1`, [third]);
+  await fixture.dal.transaction(async claimer => {
+    await claimer.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    await claimer.query("SET LOCAL statement_timeout = '5s'");
+    const {
+      rows: [{ pid }],
+    } = await claimer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+    let claim: Promise<unknown> | undefined;
+    await fixture.dal.transaction(async blocker => {
+      await blocker.query(`UPDATE ${model.tableName} SET counter = 30 WHERE id = $1`, [first]);
+      claim = model
+        .filterWhere({ label: 'pending' })
+        .orderBy('counter')
+        .orderBy('id')
+        .limit(2)
+        .update({ label: 'claimed' }, { transaction: claimer, returning: ['id', 'counter'] });
+      // The claim may reject before the blocker commits if this test fails.
+      void claim.catch(() => undefined);
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const {
+          rows: [{ waiting }],
+        } = await blocker.query<{ waiting: boolean }>(
+          'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS waiting',
+          [pid]
+        );
+        if (waiting) return;
+        await delay(20);
+      }
+      assert.fail('The claim did not wait on the blocker');
+    });
+    assert.deepEqual(await claim, {
+      rowCount: 2,
+      rows: [
+        { id: first, counter: 30 },
+        { id: second, counter: 20 },
+      ],
+    });
+  });
+});
+
+test('limited updates require a non-null, immediately enforced unique id', async () => {
+  const model = fixture.models.claim_keys;
+  const table = fixture.getTableName('claim_keys');
+  await fixture.dal.query(`INSERT INTO ${table} (id, label) VALUES ('a', 'pending')`);
+  const claim = () =>
+    model.filterWhere({ label: 'pending' }).orderBy('id').limit(1).update({ label: 'claimed' });
+  const rejectsKey = async (setup: string, teardown: string) => {
+    await fixture.dal.query(setup);
+    await assert.rejects(claim(), /require '.*\.id' to be NOT NULL with a single-column/);
+    await fixture.dal.query(teardown);
+  };
+
+  await assert.rejects(claim(), /require '.*\.id' to be NOT NULL/);
+  await rejectsKey(
+    `ALTER TABLE ${table} ADD CONSTRAINT claim_keys_nullable UNIQUE (id)`,
+    `ALTER TABLE ${table} DROP CONSTRAINT claim_keys_nullable`
+  );
+  await fixture.dal.query(`ALTER TABLE ${table} ALTER COLUMN id SET NOT NULL`);
+  await rejectsKey(
+    `ALTER TABLE ${table} ADD CONSTRAINT claim_keys_deferred UNIQUE (id) DEFERRABLE`,
+    `ALTER TABLE ${table} DROP CONSTRAINT claim_keys_deferred`
+  );
+  await rejectsKey(
+    `ALTER TABLE ${table} ADD CONSTRAINT claim_keys_composite UNIQUE (id, label)`,
+    `ALTER TABLE ${table} DROP CONSTRAINT claim_keys_composite`
+  );
+  await rejectsKey(
+    `CREATE UNIQUE INDEX claim_keys_partial ON ${table} (id) WHERE label IS NOT NULL`,
+    `DROP INDEX ${fixture.getTableName('claim_keys_partial')}`
+  );
+
+  await fixture.dal.query(`ALTER TABLE ${table} ADD CONSTRAINT claim_keys_unique UNIQUE (id)`);
+  assert.equal((await claim()).rowCount, 1);
 });
 
 test('a projected FOR UPDATE read holds its lock until commit', async () => {

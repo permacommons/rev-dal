@@ -212,6 +212,10 @@ interface RelationDefinition {
 }
 ```
 
+A `target()` callback can return a handle from `referenceModel()` or
+`defineModel()`. The source manifest can initialize before the target model is
+registered. When supplied, `targetTable` provides the table name directly.
+
 Example with a many-to-many relation:
 
 ```ts
@@ -432,7 +436,7 @@ psql -v app_db=libreviews -v app_user=libreviews_user \
 - **DataAccessLayer (`src/lib/data-access-layer.ts`)** – Owns the shared `pg.Pool`, manages migrations, and keeps a per-instance `ModelRegistry` so constructors are isolated between DALs (useful for fixtures/tests). `getModel()` resolves names, handles and manifests in that registry; see [Resolving Models from a DAL Instance](#resolving-models-from-a-dal-instance).
 - **Model runtime (`src/lib/model.ts`)** – Implements camelCase ↔︎ snake_case mapping, validation/default handling, change tracking, and persistence primitives consumed by every manifest-driven model.
 - **Manifest system (`src/lib/create-model.ts`, `src/lib/model-manifest.ts`)** – Declarative manifests define schema, relations, revision support, and custom methods. `defineModel` returns a lazy proxy constructor whose types are inferred from the manifest.
-- **Query builder (`src/lib/query-builder.ts`)** – Builds SQL fragments for predicates, joins, ordering, pagination, and deletes. `filterWhere` wraps it with typed predicates for day-to-day usage.
+- **Query builder (`src/lib/query-builder.ts`)** – Builds SQL fragments for predicates, joins, ordering, pagination, and deletes. `filterWhere` wraps it with typed predicates for day-to-day usage. The existing `rev-dal/lib/query-builder` subpath is supported. Modules under `src/lib/query/` are internal: the package does not export `rev-dal/lib/query/*`.
   - Chainables include `orderBy/limit/offset`, `whereIn`, `getJoin` (auto-selects inline or batch join based on cardinality; a to-one relation whose table is already in the query, such as a second relation to the same table, is batch-loaded). A relation's `_apply: qb => …` callback can filter (`filterWhere`), sort (`orderBy`/`asc`/`desc`), drop fields (`without`) and `limit` the related records per parent row, `whereRelated` (predicate on a related table via manifest metadata), and `chronologicalFeed` for date-backed limit+1 pagination.
 - **Revision helpers (`src/lib/revision.ts`)** – Adds static/instance helpers (`createFirstRevision`, `newRevision`, etc.) to models flagged with `hasRevisions: true`.
 - **Type helpers (`src/lib/type.ts`)** – Fluent schema builders that feed manifest inference, including virtual field descriptors and multilingual string support via `mlString`.

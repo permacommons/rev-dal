@@ -16,6 +16,7 @@ import type {
   ChronologicalFeedPage,
   CompositeFeedCursor,
   CompositeFeedOptions,
+  CompositeFeedPage,
   DateKeys,
   DeleteOptions,
   FilterWhereJoinSpec,
@@ -26,7 +27,10 @@ import type {
   ModelConstructor,
   ModelInstance,
   NumericKeys,
+  RelationOrderOptions,
   RevisionDataRecord,
+  RevisionPerDocumentOptions,
+  RowLockOptions,
   SelectableData,
 } from './model-types.js';
 import QueryBuilder, {
@@ -73,6 +77,7 @@ class FilterWhereBuilder<
   private _includeDeleted = false;
   private _includeStale = false;
   private _revisionFiltersApplied = false;
+  private _revisionScope: Predicate[] = [];
 
   constructor(
     builder: QueryBuilder<TData, TVirtual, TInstance, TRelations>,
@@ -94,11 +99,11 @@ class FilterWhereBuilder<
     }
 
     if (!this._includeStale) {
-      this._builder._addWhereCondition('_old_rev_of', 'IS', null);
+      this._revisionScope.push(this._builder._addWhereCondition('_old_rev_of', 'IS', null));
     }
 
     if (!this._includeDeleted) {
-      this._builder._addWhereCondition('_rev_deleted', '=', false);
+      this._revisionScope.push(this._builder._addWhereCondition('_rev_deleted', '=', false));
     }
   }
 
@@ -208,8 +213,8 @@ class FilterWhereBuilder<
     return this;
   }
 
-  forUpdate(): this {
-    this._builder.forUpdate();
+  forUpdate(options?: RowLockOptions): this {
+    this._builder.forUpdate(options);
     return this;
   }
 
@@ -270,6 +275,22 @@ class FilterWhereBuilder<
     return this;
   }
 
+  distinctOn(...fields: [string, ...string[]]): this {
+    this._builder.distinctOn(...fields);
+    return this;
+  }
+
+  revisionPerDocument(options?: RevisionPerDocumentOptions): this {
+    this._builder.revisionPerDocument(options);
+    this._includeStale = true;
+    this._includeDeleted = true;
+    this._builder._where = this._builder._where.filter(
+      predicate => !this._revisionScope.includes(predicate)
+    );
+    this._revisionScope = [];
+    return this;
+  }
+
   /**
    * Order results by a model column.
    *
@@ -293,8 +314,13 @@ class FilterWhereBuilder<
    * @param field Column on the related table (camelCase)
    * @param direction Sort direction
    */
-  orderByRelation(relation: TRelations, field: string, direction: 'ASC' | 'DESC' = 'ASC'): this {
-    (this._builder as QueryBuilder).orderByRelation(relation as string, field, direction);
+  orderByRelation(
+    relation: TRelations,
+    field: string,
+    direction: 'ASC' | 'DESC' = 'ASC',
+    options?: RelationOrderOptions
+  ): this {
+    this._builder.orderByRelation(relation, field, direction, options);
     return this;
   }
 
@@ -321,13 +347,14 @@ class FilterWhereBuilder<
    */
   async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: CompositeFeedOptions<TData, K>
-  ): Promise<ChronologicalFeedPage<CompositeFeedCursor, TInstance>>;
+  ): Promise<CompositeFeedPage<TInstance>>;
   async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;
   async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K> | CompositeFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]> | CompositeFeedCursor, TInstance>> {
+    this._builder._assertNoDistinctOn('chronologicalFeed');
     const { cursorField, cursor, direction: rawDirection = 'DESC', limit = 10 } = options ?? {};
     const direction = normalizeSortDirection(rawDirection);
     const normalizedLimit = Math.max(0, Math.floor(limit));

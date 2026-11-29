@@ -11,7 +11,7 @@ test('to-one projections retain root order, pagination, left joins and field opt
       {
         name: 'actors',
         create: table => `CREATE TABLE ${table} (
-          id TEXT PRIMARY KEY, display_name TEXT, secret TEXT, biography TEXT
+          id TEXT PRIMARY KEY, display_name TEXT, secret TEXT, biography TEXT, rank integer
         )`,
       },
       {
@@ -23,7 +23,7 @@ test('to-one projections retain root order, pagination, left joins and field opt
       {
         name: 'notification_roles',
         create: table => `CREATE TABLE ${table} (
-          notification_id TEXT PRIMARY KEY, actor_id TEXT, editor_id TEXT
+          notification_id TEXT PRIMARY KEY, actor_id TEXT, editor_id TEXT, rank integer
         )`,
       },
     ],
@@ -36,6 +36,7 @@ test('to-one projections retain root order, pagination, left joins and field opt
           displayName: types.string(),
           secret: types.string().sensitive(),
           biography: types.string(),
+          rank: types.number(),
         },
         camelToSnake: { displayName: 'display_name' },
       },
@@ -83,12 +84,12 @@ test('to-one projections retain root order, pagination, left joins and field opt
     const Notification = fixture.models.notifications;
     const Actors = fixture.models.actors.tableName;
     await fixture.dal.query(`INSERT INTO ${Actors} VALUES
-      ('a', 'Ada', 'private', 'long biography'), ('b', NULL, 'hidden', 'other biography')`);
+      ('a', 'Ada', 'private', 'long biography', 20), ('b', NULL, 'hidden', 'other biography', 10)`);
     await fixture.dal.query(`INSERT INTO ${Notification.tableName} VALUES
       ('1', 'a', 'b', 'body'), ('2', 'b', 'a', 'body'), ('3', NULL, 'b', 'body')`);
 
     await fixture.dal.query(`INSERT INTO ${fixture.getTableName('notification_roles')} VALUES
-      ('1', 'a', 'b'), ('2', 'b', 'a')`);
+      ('1', 'a', 'b', 10), ('2', 'b', 'a', 20)`);
 
     const calls: string[] = [];
     const originalQuery = fixture.dal.query.bind(fixture.dal);
@@ -143,6 +144,212 @@ test('to-one projections retain root order, pagination, left joins and field opt
         [enabled ? { id: '1', actor: { displayName: 'Ada' } } : { id: '1' }]
       );
     }
+    const byJunction = await Notification.filterWhere({})
+      .orderByRelation('actorThrough', 'rank')
+      .run();
+    const byTarget = await Notification.filterWhere({}).orderBy('actorThrough.rank').run();
+    const byExplicitTarget = await Notification.filterWhere({})
+      .orderByRelation('actorThrough', 'rank', 'ASC', { source: 'target' })
+      .run();
+    assert.deepEqual(
+      byJunction.map(row => row.id),
+      ['1', '2', '3']
+    );
+    assert.deepEqual(
+      byTarget.map(row => row.id),
+      ['2', '1', '3']
+    );
+    assert.deepEqual(
+      byExplicitTarget.map(row => row.id),
+      ['2', '1', '3']
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('DISTINCT ON selects one projected row per joined group with deterministic ties', async () => {
+  const fixture = await createPostgresFixture({
+    schemaPrefix: 'rev_dal_distinct_on',
+    tableDefs: [
+      {
+        name: 'threads',
+        create: table =>
+          `CREATE TABLE ${table} (id text PRIMARY KEY, "category.key" text NOT NULL, parent_id text)`,
+      },
+      {
+        name: 'comments',
+        create: table => `CREATE TABLE ${table} (
+          id text PRIMARY KEY, thread_id text NOT NULL, other_thread_id text NOT NULL,
+          created_at timestamptz NOT NULL
+        )`,
+      },
+    ],
+    modelDefs: [
+      {
+        name: 'threads',
+        hasRevisions: false,
+        schema: { id: types.string(), categoryId: types.string(), parentId: types.string() },
+        camelToSnake: { categoryId: '"category.key"', parentId: 'parent_id' },
+        options: {
+          relations: [
+            { name: 'parent', targetTable: 'threads', sourceKey: 'parentId', cardinality: 'one' },
+            { name: 'threads', targetTable: 'threads', sourceKey: 'parentId', cardinality: 'one' },
+          ],
+        },
+      },
+      {
+        name: 'comments',
+        hasRevisions: false,
+        schema: {
+          id: types.string(),
+          threadId: types.string(),
+          otherThreadId: types.string(),
+          createdAt: types.date(),
+        },
+        camelToSnake: {
+          threadId: 'thread_id',
+          otherThreadId: 'other_thread_id',
+          createdAt: 'created_at',
+        },
+        options: {
+          relations: [
+            { name: 'thread', targetTable: 'threads', sourceKey: 'threadId', cardinality: 'one' },
+            {
+              name: 'otherThread',
+              targetTable: 'threads',
+              sourceKey: 'otherThreadId',
+              cardinality: 'one',
+            },
+          ],
+        },
+      },
+    ],
+  });
+  try {
+    const { threads, comments } = fixture.models;
+    await fixture.dal.query(
+      `INSERT INTO ${threads.tableName} VALUES ('a', 'news', 'c'), ('b', 'news', 'c'), ('c', 'support', NULL)`
+    );
+    await fixture.dal.query(`INSERT INTO ${comments.tableName} VALUES
+      ('1', 'a', 'c', '2026-01-01'), ('2', 'a', 'c', '2026-01-02'),
+      ('3', 'b', 'a', '2026-01-02'), ('4', 'c', 'b', '2026-01-01')`);
+
+    for (const field of ['threads.id', '"threads"."id"', `${threads.tableName}.id`]) {
+      assert.deepEqual(await threads.filterWhere({}).orderBy(field, 'DESC').select('id'), [
+        { id: 'c' },
+        { id: 'b' },
+        { id: 'a' },
+      ]);
+    }
+    assert.deepEqual(
+      await threads.filterWhere({}).distinctOn('id').orderBy('"threads"."id"', 'DESC').select('id'),
+      [{ id: 'c' }, { id: 'b' }, { id: 'a' }]
+    );
+    assert.deepEqual(
+      await comments
+        .filterWhere({})
+        .distinctOn('thread.id')
+        .orderByRelation('thread', 'id')
+        .orderBy('id', 'DESC')
+        .select('id'),
+      [{ id: '2' }, { id: '3' }, { id: '4' }]
+    );
+
+    const latest = comments
+      .filterWhere({})
+      .orderByRelation('thread', 'categoryId')
+      .distinctOn('thread.categoryId')
+      .orderBy('createdAt', 'DESC')
+      .orderBy('id', 'DESC');
+    assert.deepEqual(await latest.select('id'), [{ id: '3' }, { id: '4' }]);
+    assert.deepEqual(
+      await latest.selectRelated({
+        fields: ['id'],
+        relations: { thread: { fields: ['categoryId'] } },
+      }),
+      [
+        { id: '3', thread: { categoryId: 'news' } },
+        { id: '4', thread: { categoryId: 'support' } },
+      ]
+    );
+
+    for (const filterFirst of [true, false]) {
+      const query = threads.filterWhere({}).getJoin({ threads: true });
+      if (filterFirst) query.whereRelated('threads', 'categoryId', 'support');
+      query.distinctOn('threads.categoryId').orderByRelation('threads', 'categoryId');
+      if (!filterFirst) query.whereRelated('threads', 'categoryId', 'support');
+      assert.deepEqual(
+        await query.orderBy('id').selectRelated({
+          fields: ['id'],
+          relations: { threads: { fields: ['categoryId'] } },
+        }),
+        [{ id: 'a', threads: { categoryId: 'support' } }]
+      );
+    }
+    assert.deepEqual(
+      await comments
+        .filterWhere({})
+        .getJoin({ thread: true })
+        .distinctOn('thread.categoryId', 'otherThread.categoryId')
+        .getJoin({ otherThread: true })
+        .orderBy('thread.categoryId')
+        .orderBy('otherThread.categoryId')
+        .orderBy('id', 'DESC')
+        .selectRelated({
+          fields: ['id'],
+          relations: {
+            thread: { fields: ['categoryId'] },
+            otherThread: { fields: ['categoryId'] },
+          },
+        }),
+      [
+        { id: '3', thread: { categoryId: 'news' }, otherThread: { categoryId: 'news' } },
+        { id: '2', thread: { categoryId: 'news' }, otherThread: { categoryId: 'support' } },
+        { id: '4', thread: { categoryId: 'support' }, otherThread: { categoryId: 'news' } },
+      ]
+    );
+
+    assert.throws(
+      () =>
+        threads
+          .filterWhere({})
+          .getJoin({ parent: { _apply: builder => builder.filterWhere({ id: 'c' }) } })
+          .distinctOn('parent.categoryId')
+          .orderBy('parent.categoryId')
+          .select('id'),
+      /cannot be combined with getJoin/
+    );
+
+    const byThread = await comments
+      .filterWhere({})
+      .distinctOn('threadId')
+      .orderBy('threadId')
+      .orderBy('createdAt', 'DESC')
+      .select('id');
+    assert.deepEqual(byThread, [{ id: '2' }, { id: '3' }, { id: '4' }]);
+    assert.throws(
+      () => comments.filterWhere({}).distinctOn('threadId').orderBy('createdAt').select('id'),
+      /ORDER BY must begin/
+    );
+    assert.throws(
+      () => comments.filterWhere({}).distinctOn('threadId').select('id'),
+      /ORDER BY must begin/
+    );
+    assert.throws(
+      () =>
+        comments
+          .filterWhere({})
+          .distinctOn('threadId')
+          .orderBy('threadId')
+          .forUpdate()
+          .select('id'),
+      /row locks/
+    );
+    await assert.rejects(
+      comments.filterWhere({ threadId: 'a' }).distinctOn('threadId').update({ threadId: 'b' }),
+      /cannot be combined with DISTINCT ON/
+    );
   } finally {
     await fixture.cleanup();
   }

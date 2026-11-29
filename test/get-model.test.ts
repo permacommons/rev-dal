@@ -60,7 +60,17 @@ const pageManifest = {
     title: types.string().max(255),
     ...revision.getSchema(),
   },
+  relations: [
+    {
+      name: 'actor',
+      target: () => referenceModel(userManifest),
+      sourceKey: '_rev_user',
+      cardinality: 'one',
+    },
+  ],
 } as const satisfies ModelManifest;
+
+const Page = defineModel(pageManifest);
 
 const User = defineModel(userManifest, {
   staticMethods: {
@@ -78,8 +88,6 @@ const User = defineModel(userManifest, {
   },
   statics: { handleOnly: 'handle' as const },
 });
-
-const Page = defineModel(pageManifest);
 
 type Side = { dal: DataAccessLayer; schemaName: string };
 
@@ -180,6 +188,24 @@ test('each DAL returns its own registered constructor', () => {
   assert.equal(b.dal.getModel(referenceModel(userManifest)), userB);
   assert.equal(b.dal.getModel('gm_users'), userB);
   assert.equal(b.dal.getModel(`${b.schemaName}.gm_users`), userB);
+  assert.equal(resolverCalls, 0);
+});
+
+test('a target-only relation loads a model registered after its source', async () => {
+  breakResolver();
+  const actor = await b.dal.getModel(User).create({ displayName: 'Ada' });
+  const PageB = b.dal.getModel(Page);
+  const page = await PageB.createFirstRevision(actor);
+  page.title = 'First';
+  await page.save();
+  const row = await PageB.filterWhere({ id: page.id })
+    .selectRelated({
+      fields: ['title'],
+      relations: { actor: { fields: ['displayName'] } },
+    })
+    .first();
+
+  assert.deepEqual(row, { title: 'First', actor: { displayName: 'Ada' } });
   assert.equal(resolverCalls, 0);
 });
 

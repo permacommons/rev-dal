@@ -37,8 +37,21 @@ export function columnReference(
   return relation ? `${relation}.${rendered}` : rendered;
 }
 
+const configuredIdentifier = String.raw`(?:[a-zA-Z_\u0080-\uFFFF][a-zA-Z_0-9$\u0080-\uFFFF]*|"(?:[^"]|"")+")`;
+const singleIdentifier = new RegExp(`^${configuredIdentifier}$`);
+const identifierPath = new RegExp(
+  String.raw`^${configuredIdentifier}(?:\s*\.\s*${configuredIdentifier})*$`
+);
+const identifierSegment = new RegExp(configuredIdentifier, 'g');
+
 export function isConfiguredIdentifier(column: string): boolean {
-  return /^(?:[a-zA-Z_\u0080-\uFFFF][a-zA-Z_0-9$\u0080-\uFFFF]*|"(?:[^"]|"")+")$/.test(column);
+  return singleIdentifier.test(column);
+}
+
+/** Split a SQL identifier path, retaining the original quoting of each part. */
+export function configuredIdentifierParts(path: string): string[] | null {
+  const trimmed = path.trim();
+  return identifierPath.test(trimmed) ? trimmed.match(identifierSegment) : null;
 }
 
 // A cast is a type name, with optional numeric modifiers and array dimensions.

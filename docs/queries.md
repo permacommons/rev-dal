@@ -178,6 +178,37 @@ relation is a plain object containing only its selected fields, or `null` if
 the left join has no match. Sensitive fields require `includeSensitive()` on
 the root or the `includeSensitive` list in the relevant relation selection.
 
+### Selecting the first row in each group
+
+Use `distinctOn(...fields)` to select one row per combination of persisted field
+values. Start the ordering with the grouping fields, then add the sort order
+that picks a winner in each group. Finish with a unique field to break ties.
+Grouping fields can be omitted from the projection.
+
+```typescript
+const latest = await ForumComment.filterWhere({})
+  .distinctOn('thread.category')
+  .orderBy('thread.category')
+  .orderBy('createdAt', 'DESC')
+  .orderBy('id', 'DESC')
+  .selectRelated({
+    fields: ['id', 'createdAt'],
+    relations: { thread: { fields: ['category'] } },
+  });
+```
+
+A declared to-one relation can supply a grouping field using `relation.field`
+in `distinctOn()`. Use the same path in `orderBy()` or pass the relation and
+field separately to `orderByRelation()`. For a through relation,
+`orderByRelation()` defaults to the junction column. Pass
+`{ source: 'target' }` as the fourth argument to order by a modeled field on
+the to-one target. This also works when the relation name matches the root
+table name and `orderBy('table.field')` refers to the root. The left join gives
+missing relations a null grouping key. You can add a `whereRelated()` filter
+on the same relation before or after grouping.
+For revision history across documents, see
+[selecting one revision per document](revisions.md#selecting-one-revision-per-document).
+
 ### Composite chronological cursors
 
 For feeds whose timestamps can tie or have microseconds, pass a persisted,
@@ -199,6 +230,11 @@ const page = await Change.filterWhere({}).chronologicalFeed({
   cursor: previousPage?.nextCursor,
 });
 ```
+
+`nextCursor` is available while more rows exist in the requested direction.
+Every non-empty composite page also provides `lastCursor`, including the
+final page. For an ascending feed, save it and pass it back as `cursor` to poll
+for new rows. An empty page has no cursor, so keep the previous one.
 
 Omitting `tieBreaker` uses the original single-field cursor API.
 
@@ -228,7 +264,8 @@ so the counter change commits or rolls back with the transaction.
 
 To lock matching root rows until the transaction ends, chain `forUpdate()`
 or pass `forUpdate: true` to `get()` or `getAll()`. A locking read requires a
-client from an active transaction and works with projections.
+client from an active transaction and works with projections. Chain
+`forUpdate({ skipLocked: true })` to omit rows another transaction holds.
 
 ### Atomic filtered updates
 
@@ -248,7 +285,30 @@ const claim = await ResetToken.filterWhere({ id, usedAt: null })
 Field mappings and schema validators apply. List sensitive assignments in
 `updateSensitive` and opt into sensitive return fields with `includeSensitive()`.
 You can supply a transaction through the update options or `withTransaction()`.
-Updates operate on the root model and require an unpaginated query.
+Updates operate on the root table. Pair `orderBy()` with `limit()` to select
+and update a batch in one statement. Limited updates identify the selected rows
+by the model's mapped `id` column. rev-dal checks the database catalog and
+rejects the update unless that column is `NOT NULL` and has a single-column,
+non-partial, non-deferrable unique constraint or primary key. A passing check
+is remembered for the DAL instance. Keep the key stable: rev-dal cannot detect an application that
+changes `id` values while claims run.
+The statement locks the selected rows automatically. Add `forUpdate({ skipLocked: true })` to let competing workers
+take different batches without waiting on each other's row locks.
+
+```typescript
+const claim = await Job.filterWhere({ status: 'pending', availableAt: Job.ops.lte(now) })
+  .orderBy('availableAt')
+  .orderBy('id')
+  .limit(10)
+  .forUpdate({ skipLocked: true })
+  .update({ status: 'processing' }, { returning: ['id'] });
+```
+
+The returned rows follow the locking query’s selection order, including when
+a concurrent write changes a sort key. Add a unique tie-breaker for
+deterministic ordering. A claim can run directly on the pool
+or participate in an explicit transaction. Joins, grouping, and offsets are
+unsupported for filtered updates.
 
 ### Deleting records
 

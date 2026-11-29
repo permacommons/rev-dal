@@ -27,6 +27,18 @@ links and heading anchors after moving or renaming documentation. Keep new
 documentation included in the package through `package.json`'s `files` list.
 Update `TODO.md` when implementing an item listed there.
 
+## Reviewing query changes
+
+- Use stable, database-enforced keys to identify rows across stages of a write. For
+  concurrency changes, exercise the relevant transaction interleavings on
+  PostgreSQL with explicit synchronization.
+- Reuse shared query planning and identifier resolution. Keep TypeScript's
+  accepted inputs aligned with runtime behavior, and test composition with
+  existing builder methods when they share query state.
+- Verify changes at the affected boundary. Use
+  [PostgreSQL integration tests](CONTRIBUTING.md#test-database-setup) for
+  database behavior and type tests for TypeScript contracts.
+
 ## Releases
 
 Release automation lives in this repository and uses our own scripts, official
@@ -53,7 +65,7 @@ changing publication configuration.
   breaking changes increment the minor version. Choose `1.0.0` explicitly when
   committing to a stable API. Afterwards use normal major/minor/patch semantics.
 - Compatibility includes runtime behavior, TypeScript declarations, all exported
-  `rev-dal/lib/*` subpaths, the SQL setup export, and database requirements.
+  `rev-dal/lib/*` subpaths (`rev-dal/lib/query/*` is internal and not exported), the SQL setup export, and database requirements.
 - Record changes and migration instructions in `releases/<version>.md`. Explain
   database or grant changes explicitly; declaring models does not migrate tables.
 - Versions, released notes, and `v<version>` tags are immutable. Fix an already

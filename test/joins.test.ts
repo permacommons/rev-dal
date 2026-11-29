@@ -248,17 +248,20 @@ test('getJoin after whereRelated on the same relation joins it once', async () =
   assert.strictEqual(things[0]._data.owner_note, 'n');
 });
 
-test('filtering on a relation whose table is already joined fails with a clear error', () => {
-  assert.throws(
-    () =>
-      Things.filterWhere({})
-        .whereRelated('owner', 'name', 'Alice')
-        .whereRelated('editor', 'name', 'Bob'),
-    /Cannot join relation 'editor' inline: '.*people' is already joined by another relation/
-  );
-  assert.throws(
-    () => Things.filterWhere({}).whereRelated('parent', 'title', 'Room'),
-    /Cannot join relation 'parent' inline: it refers back to/
+test('filters can use distinct aliases for repeated to-one targets and a self-relation', async () => {
+  const parentID = await insertThing({ title: 'Room', ownerID: null });
+  const match = await insertThing({ title: 'Shelf', ownerID: alice, editorID: bob, parentID });
+  await insertThing({ title: 'Stool', ownerID: alice, editorID: alice, parentID });
+  await insertThing({ title: 'Table', ownerID: alice, editorID: bob });
+
+  const rows = await Things.filterWhere({})
+    .whereRelated('owner', 'name', 'Alice')
+    .whereRelated('editor', 'name', 'Bob')
+    .whereRelated('parent', 'title', 'Room')
+    .run();
+  assert.deepEqual(
+    rows.map(row => row.id),
+    [match]
   );
 });
 

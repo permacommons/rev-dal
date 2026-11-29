@@ -72,6 +72,7 @@ npm run test:types
 
 - `src/index.ts` – Public entry point that re-exports constructors, types, and helpers.
 - `src/lib/` – Core implementation (connection management, manifests, query builder, filters, revision system, schema types).
+- `src/lib/query/` – Query builder internals for SQL aliases, predicates, join planning and execution, projections, and feeds.
 - `setup-db-grants.sql` – Grants applied to shared environments.
 
 ## Releases
