@@ -59,6 +59,10 @@ test('preparation updates both manifests without running lifecycle scripts', t =
     notesPath: 'releases/0.2.0.md',
   });
   assert.equal(readFileSync(join(directory, 'releases/0.2.0.md'), 'utf8'), `# 0.2.0\n\n${notes}\n`);
+  const body = readFileSync(join(directory, 'release-pr.md'), 'utf8');
+  assert.ok(body.startsWith(`# 0.2.0\n\n${notes}\n`));
+  assert.match(body, /branch%3Arelease%2Fv0\.2\.0%20event%3Aworkflow_dispatch/);
+  assert.match(body, /not execute them for a PR opened with `GITHUB_TOKEN`/);
   const lock = JSON.parse(readFileSync(join(directory, 'package-lock.json'), 'utf8'));
   lock.packages[''].version = '0.1.0';
   writeFileSync(join(directory, 'package-lock.json'), JSON.stringify(lock));
