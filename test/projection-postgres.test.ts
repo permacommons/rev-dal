@@ -154,12 +154,14 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
     tableDefs: [
       {
         name: 'threads',
-        create: table => `CREATE TABLE ${table} (id text PRIMARY KEY, category_key text NOT NULL)`,
+        create: table =>
+          `CREATE TABLE ${table} (id text PRIMARY KEY, category_key text NOT NULL, parent_id text)`,
       },
       {
         name: 'comments',
         create: table => `CREATE TABLE ${table} (
-          id text PRIMARY KEY, thread_id text NOT NULL, created_at timestamptz NOT NULL
+          id text PRIMARY KEY, thread_id text NOT NULL, other_thread_id text NOT NULL,
+          created_at timestamptz NOT NULL
         )`,
       },
     ],
@@ -167,17 +169,37 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
       {
         name: 'threads',
         hasRevisions: false,
-        schema: { id: types.string(), categoryId: types.string() },
-        camelToSnake: { categoryId: 'category_key' },
+        schema: { id: types.string(), categoryId: types.string(), parentId: types.string() },
+        camelToSnake: { categoryId: 'category_key', parentId: 'parent_id' },
+        options: {
+          relations: [
+            { name: 'parent', targetTable: 'threads', sourceKey: 'parentId', cardinality: 'one' },
+          ],
+        },
       },
       {
         name: 'comments',
         hasRevisions: false,
-        schema: { id: types.string(), threadId: types.string(), createdAt: types.date() },
-        camelToSnake: { threadId: 'thread_id', createdAt: 'created_at' },
+        schema: {
+          id: types.string(),
+          threadId: types.string(),
+          otherThreadId: types.string(),
+          createdAt: types.date(),
+        },
+        camelToSnake: {
+          threadId: 'thread_id',
+          otherThreadId: 'other_thread_id',
+          createdAt: 'created_at',
+        },
         options: {
           relations: [
             { name: 'thread', targetTable: 'threads', sourceKey: 'threadId', cardinality: 'one' },
+            {
+              name: 'otherThread',
+              targetTable: 'threads',
+              sourceKey: 'otherThreadId',
+              cardinality: 'one',
+            },
           ],
         },
       },
@@ -186,10 +208,11 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
   try {
     const { threads, comments } = fixture.models;
     await fixture.dal.query(
-      `INSERT INTO ${threads.tableName} VALUES ('a', 'news'), ('b', 'news'), ('c', 'support')`
+      `INSERT INTO ${threads.tableName} VALUES ('a', 'news', 'c'), ('b', 'news', 'c'), ('c', 'support', NULL)`
     );
     await fixture.dal.query(`INSERT INTO ${comments.tableName} VALUES
-      ('1', 'a', '2026-01-01'), ('2', 'a', '2026-01-02'), ('3', 'b', '2026-01-02'), ('4', 'c', '2026-01-01')`);
+      ('1', 'a', 'c', '2026-01-01'), ('2', 'a', 'c', '2026-01-02'),
+      ('3', 'b', 'a', '2026-01-02'), ('4', 'c', 'b', '2026-01-01')`);
 
     const latest = comments
       .filterWhere({})
@@ -206,6 +229,39 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
       [
         { id: '3', thread: { categoryId: 'news' } },
         { id: '4', thread: { categoryId: 'support' } },
+      ]
+    );
+
+    assert.deepEqual(
+      await threads
+        .filterWhere({})
+        .distinctOn('parent.categoryId')
+        .orderBy('parent.categoryId')
+        .whereRelated('parent', 'id', 'c')
+        .orderBy('id')
+        .selectRelated({ fields: ['id'], relations: { parent: { fields: ['categoryId'] } } }),
+      [{ id: 'a', parent: { categoryId: 'support' } }]
+    );
+    assert.deepEqual(
+      await comments
+        .filterWhere({})
+        .getJoin({ thread: true })
+        .distinctOn('thread.categoryId', 'otherThread.categoryId')
+        .getJoin({ otherThread: true })
+        .orderBy('thread.categoryId')
+        .orderBy('otherThread.categoryId')
+        .orderBy('id', 'DESC')
+        .selectRelated({
+          fields: ['id'],
+          relations: {
+            thread: { fields: ['categoryId'] },
+            otherThread: { fields: ['categoryId'] },
+          },
+        }),
+      [
+        { id: '3', thread: { categoryId: 'news' }, otherThread: { categoryId: 'news' } },
+        { id: '2', thread: { categoryId: 'news' }, otherThread: { categoryId: 'support' } },
+        { id: '4', thread: { categoryId: 'support' }, otherThread: { categoryId: 'news' } },
       ]
     );
 

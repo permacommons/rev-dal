@@ -675,7 +675,7 @@ class QueryBuilder<
       return undefined;
     }
 
-    const joined = this._joinedTargets?.[relation] ?? this._addSimpleJoin(relation);
+    const joined = this._addSimpleJoin(relation, Object.keys(this._simpleJoins ?? {}).length);
     return columnReference(
       target._getDbFieldName(field),
       'configured-identifier',
@@ -721,11 +721,8 @@ class QueryBuilder<
       return this;
     }
 
-    if (!this._simpleJoins || !this._simpleJoins[relationName]) {
-      this._addSimpleJoin(relationName);
-    }
-
-    const targetTable = joinInfo.joinTable || joinInfo.table;
+    const joined = this._addSimpleJoin(relationName);
+    const targetTable = joined?.junctionReference ?? joined?.reference;
     if (!targetTable) {
       debug.db(`Warning: Relation '${relationName}' missing table metadata for ordering`);
       return this;
@@ -802,8 +799,8 @@ class QueryBuilder<
     return processJoin(this, relationName, relationSpec);
   }
 
-  _addSimpleJoin(relationName) {
-    return addSimpleJoin(this, relationName);
+  _addSimpleJoin(relationName: string, aliasIndex?: number) {
+    return addSimpleJoin(this, relationName, aliasIndex);
   }
 
   _inlineJoinConflict(joinInfo: RelationJoinInfo): string | null {
@@ -1357,11 +1354,8 @@ class QueryBuilder<
       return this;
     }
 
-    if (!this._simpleJoins || !this._simpleJoins[relationName]) {
-      this._addSimpleJoin(relationName);
-    }
-
-    const column = `${joinInfo.table}.${this._normalizeColumnName(field)}`;
+    const joined = this._addSimpleJoin(relationName);
+    const column = `${joined!.reference}.${this._normalizeColumnName(field)}`;
     this._addWhereCondition(column, operator, value);
     return this;
   }
@@ -1699,6 +1693,10 @@ class QueryBuilder<
       sql = buildClaimUpdate({
         table,
         lockTarget: quoteIdentifier(effectivePostgresIdentifier(this.tableName)),
+        identityColumn: columnReference(
+          this._persistedField('id', 'limited update').column,
+          'configured-identifier'
+        ),
         where: where.sql,
         orderBy: this._orderBy,
         limitPlaceholder: `$${params.length}`,

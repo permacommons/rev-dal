@@ -5,6 +5,7 @@ import { SqlAliases, type SqlTableReference } from './aliases.js';
 interface ClaimUpdate {
   table: SqlTableReference;
   lockTarget: string;
+  identityColumn: string;
   where: string;
   orderBy: readonly string[];
   limitPlaceholder: string;
@@ -16,6 +17,7 @@ interface ClaimUpdate {
 export function buildClaimUpdate({
   table,
   lockTarget,
+  identityColumn,
   where,
   orderBy,
   limitPlaceholder,
@@ -35,20 +37,16 @@ export function buildClaimUpdate({
         return `${quoteIdentifier(alias)}${order.slice(directionStart)}`;
       })
     : [];
-  // A tuple's table and row addresses identify it within this statement, even
-  // when the model has a composite key or its table is partitioned.
-  const identity = [
-    `${table.qualify('tableoid')} AS relation_id`,
-    `${table.qualify('ctid')} AS row_id`,
-  ];
+  // Locking reads can return a newer tuple version than the UPDATE can see
+  // in its initial scan. Match the two versions by the model's stable key.
+  const identity = table.qualify(identityColumn);
   const candidates =
-    `SELECT ${[...identity, ...sortColumns.sql].join(', ')} FROM ${table.sql} WHERE ${where}` +
+    `SELECT ${[`${identity} AS row_id`, ...sortColumns.sql].join(', ')} FROM ${table.sql} WHERE ${where}` +
     ` ORDER BY ${orderBy.join(', ')} LIMIT ${limitPlaceholder} FOR UPDATE OF ${lockTarget}` +
     (skipLocked ? ' SKIP LOCKED' : '');
   const update =
     `UPDATE ${table.sql} SET ${assignments.join(', ')} FROM ${claim}` +
-    ` WHERE ${table.qualify('tableoid')} = ${claim}.relation_id` +
-    ` AND ${table.qualify('ctid')} = ${claim}.row_id`;
+    ` WHERE ${identity} = ${claim}.row_id`;
   const withCandidates = `WITH ${claim} AS (${candidates})`;
   if (!returnSql.length) return `${withCandidates} ${update}`;
 

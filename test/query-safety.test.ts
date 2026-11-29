@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test, { after, before, beforeEach } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { createFilterWhereStatics } from '../src/lib/filter-where.js';
 import { referenceModel } from '../src/lib/model-handle.js';
@@ -647,6 +648,41 @@ test('concurrent ordered claims skip held rows and return batches in selection o
     .update({ tags: ['claimed'] });
   assert.deepEqual(remaining, { rowCount: 1, rows: [] });
   assert.equal(await due().count(), 0);
+});
+
+test('a waiting ordered claim updates the latest version when the row remains eligible', async () => {
+  const model = fixture.models.labels;
+  const id = await insertLabel('pending', []);
+  await fixture.dal.transaction(async claimer => {
+    await claimer.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    await claimer.query("SET LOCAL statement_timeout = '5s'");
+    const {
+      rows: [{ pid }],
+    } = await claimer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+    let claim: Promise<unknown> | undefined;
+    await fixture.dal.transaction(async blocker => {
+      await blocker.query(`UPDATE ${model.tableName} SET counter = 11 WHERE id = $1`, [id]);
+      claim = model
+        .filterWhere({ label: 'pending' })
+        .orderBy('id')
+        .limit(1)
+        .update({ label: 'claimed' }, { transaction: claimer, returning: ['id', 'counter'] });
+      // The claim may reject before the blocker commits if this test fails.
+      void claim.catch(() => undefined);
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const {
+          rows: [{ waiting }],
+        } = await blocker.query<{ waiting: boolean }>(
+          'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS waiting',
+          [pid]
+        );
+        if (waiting) return;
+        await delay(20);
+      }
+      assert.fail('The claim did not wait on the blocker');
+    });
+    assert.deepEqual(await claim, { rowCount: 1, rows: [{ id, counter: 11 }] });
+  });
 });
 
 test('a projected FOR UPDATE read holds its lock until commit', async () => {

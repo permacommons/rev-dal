@@ -415,19 +415,18 @@ export interface RevisionPerDocumentOptions {
   documentIds?: readonly string[];
 }
 
-type DistinctOnField<Root, Relations extends string, Related> =
+type DistinctOnField<Root, Related> =
   | Extract<keyof Root, string>
   | {
-      [Name in Relations]: `${Name}.${Name extends keyof Related
-        ? Extract<keyof Related[Name], string>
-        : string}`;
-    }[Relations];
+      [Name in Extract<keyof Related, string>]: `${Name}.${Extract<keyof Related[Name], string>}`;
+    }[Extract<keyof Related, string>];
 
 export interface ModelQueryBuilder<
   TData extends JsonObject,
   TVirtual extends JsonObject,
   TInstance extends ModelInstance<TData, TVirtual>,
   TRelations extends string = string,
+  TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
 > extends PromiseLike<TInstance[]> {
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
@@ -435,42 +434,36 @@ export interface ModelQueryBuilder<
   forUpdate(options?: RowLockOptions): this;
   includeSensitive(
     fields: string | string[]
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   getJoin(
     joinSpec: FilterWhereJoinSpec<TRelations>
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   distinctOn(
-    first: DistinctOnField<
-      SelectableData<TData, TInstance>,
-      TRelations,
-      Record<TRelations, JsonObject>
-    >,
-    ...rest: DistinctOnField<
-      SelectableData<TData, TInstance>,
-      TRelations,
-      Record<TRelations, JsonObject>
-    >[]
+    first: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>,
+    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>[]
   ): this;
   orderBy(
     field: string,
     direction?: 'ASC' | 'DESC'
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   orderByRelation(
     relation: TRelations,
     field: string,
     direction?: 'ASC' | 'DESC'
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
-  limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
+  limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   between(
     startDate: Date,
     endDate: Date,
     options?: JsonObject
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   contains(
     field: string,
     value: unknown
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
-  groupBy(fields: string | string[]): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
+  groupBy(
+    fields: string | string[]
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   delete(options?: DeleteOptions): Promise<number>;
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
   count(): Promise<number>;
@@ -686,8 +679,8 @@ export interface FilterWhereQueryBuilder<
     documentId: string
   ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
   distinctOn(
-    first: DistinctOnField<SelectableData<TData, TInstance>, TRelations, TRelationData>,
-    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelations, TRelationData>[]
+    first: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>,
+    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>[]
   ): this;
   revisionPerDocument(options?: RevisionPerDocumentOptions): this;
   orderBy(
@@ -813,8 +806,8 @@ export interface ModelConstructor<
   orderBy(
     field: string,
     direction?: 'ASC' | 'DESC'
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
-  limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
+  limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   /**
    * Attach related records defined in the manifest.
    *
@@ -824,19 +817,19 @@ export interface ModelConstructor<
    */
   getJoin(
     joinSpec: FilterWhereJoinSpec<TRelations>
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   between(
     startDate: Date,
     endDate: Date,
     options?: JsonObject
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   contains(
     field: string,
     value: unknown
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   getMultipleNotStaleOrDeleted(
     ids: string[]
-  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
 
   define(name: string, handler: InstanceMethod<TInstance>): void;
   defineRelation(name: string, config: JsonObject): void;

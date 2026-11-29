@@ -279,8 +279,9 @@ Field mappings and schema validators apply. List sensitive assignments in
 `updateSensitive` and opt into sensitive return fields with `includeSensitive()`.
 You can supply a transaction through the update options or `withTransaction()`.
 Updates operate on the root table. Pair `orderBy()` with `limit()` to select
-and update a batch in one statement. The statement locks the selected rows
-automatically. Add `forUpdate({ skipLocked: true })` to let competing workers
+and update a batch in one statement. Limited updates require the model's
+mapped `id` column to be a stable, non-null, database-enforced unique key.
+The statement locks the selected rows automatically. Add `forUpdate({ skipLocked: true })` to let competing workers
 take different batches without waiting on each other's row locks.
 
 ```typescript

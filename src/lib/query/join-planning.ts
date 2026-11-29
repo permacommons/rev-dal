@@ -8,6 +8,7 @@ import { SqlAliases, tableReferencesConflict } from './aliases.js';
 export interface JoinedTarget {
   reference: string;
   present: string;
+  junctionReference?: string;
 }
 
 export interface RelationJoinInfo extends JsonObject {
@@ -102,7 +103,8 @@ export function addInlineJoin(
   aliases.reserve(join.joinTable);
 
   let targetReference = join.table;
-  let junctionSource = join.joinTable;
+  let junctionReference = join.joinTable;
+  let junctionSource = junctionReference;
   let junctionCondition = join.joinTableOn;
   let condition = join.condition;
 
@@ -119,7 +121,7 @@ export function addInlineJoin(
       columnReference(field, 'configured-sql', reference);
     let source = column(builder.tableName, join.sourceColumn);
     if (join.joinTable && join.joinTableSourceColumn && join.joinTableTargetColumn) {
-      const junctionReference = aliases.allocate(`__rev_dal_junction_${alias.index}`);
+      junctionReference = aliases.allocate(`__rev_dal_junction_${alias.index}`);
       junctionSource = `${join.joinTable} AS ${junctionReference}`;
       junctionCondition = `${source} = ${column(junctionReference, join.joinTableSourceColumn)}`;
       source = column(junctionReference, join.joinTableTargetColumn);
@@ -136,7 +138,7 @@ export function addInlineJoin(
     condition += ` AND ${target.reference}._old_rev_of IS NULL AND (${target.reference}._rev_deleted IS NULL OR ${target.reference}._rev_deleted = false)`;
   }
   builder._joins.push(`LEFT JOIN ${target.source} ON ${condition}`);
-  return target;
+  return { ...target, junctionReference };
 }
 
 /**
@@ -148,20 +150,21 @@ export function addInlineJoin(
 export function processJoin(
   builder: Pick<
     QueryBuilder,
-    '_getJoinInfo' | '_inlineJoinConflict' | '_addComplexJoin' | '_addSimpleJoin'
+    '_getJoinInfo' | '_inlineJoinConflict' | '_addComplexJoin' | '_addSimpleJoin' | '_simpleJoins'
   >,
   relationName,
   relationSpec
 ) {
   // Handle simple boolean joins (e.g., { teams: true })
   if (relationSpec === true) {
+    if (Object.hasOwn(builder._simpleJoins ?? {}, relationName)) return;
     // Check cardinality to auto-select optimal strategy:
     // - 'one' → inline join (single query)
     // - 'many' → batch loader (follow-up query, avoids row multiplication)
     const joinInfo = builder._getJoinInfo(relationName);
     if (joinInfo && (joinInfo.cardinality === 'many' || builder._inlineJoinConflict(joinInfo))) {
-      // Use the batch loader for many relations, and for relations whose
-      // table can't be joined inline again (joined tables aren't aliased)
+      // Boolean eager loads can use a separate query when an inline join
+      // would collide with an existing SQL reference.
       builder._addComplexJoin(relationName, {});
     } else {
       builder._addSimpleJoin(relationName);
@@ -191,9 +194,10 @@ export function addSimpleJoin(
     | '_inlineJoinConflict'
     | '_addInlineJoin'
   >,
-  relationName
+  relationName: string,
+  aliasIndex?: number
 ) {
-  if (builder._simpleJoins?.[relationName]) {
+  if (Object.hasOwn(builder._simpleJoins ?? {}, relationName)) {
     return builder._joinedTargets?.[relationName]; // Already joined (e.g. by whereRelated)
   }
 
@@ -204,38 +208,37 @@ export function addSimpleJoin(
   }
 
   const conflict = builder._inlineJoinConflict(joinInfo);
-  if (conflict) {
+  if (conflict && aliasIndex === undefined) {
     throw new Error(
       `Cannot join relation '${relationName}' inline: ${conflict}. ` +
         'Load it with getJoin() instead, which falls back to a separate query.'
     );
   }
 
-  const target = builder._addInlineJoin(joinInfo);
-  (builder._joinedTargets ??= {})[relationName] = target;
+  const target = builder._addInlineJoin(
+    joinInfo,
+    conflict && aliasIndex !== undefined ? { name: relationName, index: aliasIndex } : undefined
+  );
+  (builder._joinedTargets ??= Object.create(null))[relationName] = target;
 
   // Mark this relation for result processing
-  if (!builder._simpleJoins) {
-    builder._simpleJoins = {};
-  }
-  builder._simpleJoins[relationName] = joinInfo;
+  (builder._simpleJoins ??= Object.create(null))[relationName] = joinInfo;
   return target;
 }
 
 /**
- * Explain why a relation's tables can't be joined inline into this query,
- * or return null if they can. Joined tables are referenced by name rather
- * than by alias, so each table may appear only once.
+ * Explain why a relation needs aliases for an inline join, or return null
+ * if its table references are available.
  * @private
  */
 export function inlineJoinConflict(
-  builder: Pick<QueryBuilder, 'tableName' | '_simpleJoins' | '_aliases'>,
+  builder: Pick<QueryBuilder, 'tableName' | '_joinedTargets' | '_aliases'>,
   joinInfo: RelationJoinInfo
 ): string | null {
   const joined = [builder.tableName];
-  for (const info of Object.values(builder._simpleJoins ?? {})) {
-    joined.push(info.table);
-    if (info.joinTable) joined.push(info.joinTable);
+  for (const target of Object.values(builder._joinedTargets ?? {})) {
+    joined.push(target.reference);
+    if (target.junctionReference) joined.push(target.junctionReference);
   }
 
   for (const table of [joinInfo.table, joinInfo.joinTable]) {

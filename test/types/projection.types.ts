@@ -65,6 +65,10 @@ Page.filterWhere({}).distinctOn();
 Page.filterWhere({}).distinctOn('computed');
 // @ts-expect-error Related grouping fields must exist on the target
 Notification.filterWhere({}).distinctOn('actor.unknown');
+// @ts-expect-error To-many relations cannot supply grouping fields
+Notification.filterWhere({}).distinctOn('actors.id');
+// @ts-expect-error Static builder entry points also retain the to-one relation map
+Notification.orderBy('id').distinctOn('actors.id');
 
 const Author = referenceModel({
   tableName: 'authors',
@@ -298,3 +302,5 @@ UntypedNotification.filterWhere({}).selectRelated({
   fields: ['id'],
   relations: { actor: { fields: ['displayName'] } },
 });
+
+UntypedNotification.filterWhere({}).distinctOn('actor.displayName');

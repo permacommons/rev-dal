@@ -52,7 +52,7 @@ export function projectRelations(
     builder
   ) as typeof builder;
   snapshot._joins = [...builder._joins];
-  snapshot._joinedTargets = { ...builder._joinedTargets };
+  snapshot._joinedTargets = Object.assign(Object.create(null), builder._joinedTargets);
   snapshot._aliases = builder._aliasAllocator().copy();
   snapshot._simpleJoins = Object.assign(Object.create(null), builder._simpleJoins);
   const rootFields = [...new Set(fields)];
@@ -75,13 +75,7 @@ export function projectRelations(
     if (!selection.fields.length) throw new TypeError(`Select at least one field on '${name}'.`);
     const target = snapshot._getRelatedModel(name, join);
     if (!target) throw new Error(`Related model not found for relation '${name}'.`);
-    let joined = snapshot._joinedTargets?.[name];
-    if (!Object.hasOwn(snapshot._simpleJoins ?? {}, name)) {
-      joined = snapshot._inlineJoinConflict(join)
-        ? snapshot._addInlineJoin(join, { name, index })
-        : snapshot._addSimpleJoin(name);
-    }
-    const { reference, present } = joined!;
+    const { reference, present } = snapshot._addSimpleJoin(name, index)!;
 
     const marker = results.add(`(${present})`);
     const readFields = results.select(selection.fields, field => {
