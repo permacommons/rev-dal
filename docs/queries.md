@@ -13,6 +13,7 @@ Every manifest-based model ships a typed query entry point:
   - Automatic revision guards (`_old_rev_of IS NULL`, `_rev_deleted = false`) with opt-outs (`includeDeleted()`, `includeStale()`).
   - Revision history helpers: `getAllRevisions(documentId)` returns all revisions (current + archived), `getRevisionByRevId(revId, documentId)` finds a specific revision.
   - Fluent chaining (`and`, `or`, `revisionData`, `orderBy`, `orderByRelation`, `limit`, `offset`, `getJoin`, `whereRelated`, `whereIn`, `chronologicalFeed`, `delete`, `count`, `average`, `groupBy`, `aggregateGrouped`).
+  - [`toSQL()`](#inspecting-generated-sql) returns the statement a query would send, without sending it.
   - Promise-like behaviour so `await Model.filterWhere({ ... })` works without `.run()`.
   - Input safety: `limit`/`offset` accept only non-negative integers and sort directions only `ASC`/`DESC` (case-insensitive); anything else throws a `TypeError`. An empty `whereIn(field, [])` or `ops.containsAny([])` matches no rows rather than dropping the filter.
 
@@ -341,6 +342,51 @@ things.forEach(thing => {
 ```
 
 Supports `COUNT`, `AVG`, `SUM`, `MIN`, `MAX`. Returns `Map<string, number>` keyed by the first `groupBy` field. For aggregates other than COUNT, specify `aggregateField` option.
+
+### Inspecting generated SQL
+
+`toSQL()` returns the statement a query would send, as `{ text, params }`,
+without sending it. Without an argument it describes `run()`. To describe
+another terminal method, pass a callback that calls it on the query it
+receives:
+
+```ts
+const query = ForumComment.filterWhere({})
+  .whereRelated('thread', 'attachedType', null)
+  .distinctOn('thread.category')
+  .orderBy('thread.category')
+  .orderBy('createdAt', 'DESC');
+
+const { text, params } = await query.toSQL();
+await query.toSQL(q => q.count());
+await query.toSQL(q => q.selectRelated({ fields: ['id'], relations: { thread: { fields: ['title'] } } }));
+await Job.filterWhere({ status: 'pending' }).toSQL(q => q.update({ status: 'claimed' }));
+```
+
+The callback receives a copy, so `toSQL()` leaves the original query
+unchanged. The returned text is exactly what execution sends, including
+revision guards, joins, `DISTINCT ON`, locking clauses, and the extra row a
+chronological feed requests to detect another page. It works for row queries
+and projections, aggregates, filtered updates, counters, deletes, and feeds.
+
+What `toSQL()` does not cover:
+
+- **Database checks.** Execution queries the database before some statements:
+  a composite feed checks its tie-breaker's column type, a limited filtered
+  update checks the table's key, and a locking read checks that its
+  transaction is active. `toSQL()` skips these checks, so it needs no
+  connection. A locking read still requires `withTransaction()`.
+- **Batch relation loads.** Relations loaded with `getJoin({ relation: {} })`
+  run in separate statements that depend on the root query's results. Only the
+  root statement is returned.
+
+Validation errors that execution raises before sending a statement, such as an
+inline join in a composite feed or an offset in a filtered update, are raised
+by `toSQL()` too. A terminal method that sends no statement, such as a feed
+with `limit: 0`, makes `toSQL()` throw.
+
+`params` holds the actual bound values. Treat it like the data it contains
+before logging it.
 
 ## Batch Loading Relations
 

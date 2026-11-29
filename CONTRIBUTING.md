@@ -91,8 +91,9 @@ the reasoning stays searchable under the label.
 
 Every query feature ships with type tests for its accepted inputs and
 PostgreSQL tests of its composition with relation joins, revision guards, and
-projections. The SQL it generates should be easy to read in logs; SQL that is
-hard to follow suggests the feature is too complex. Features that are rarely
+projections. The SQL it generates should be easy to read in
+[`toSQL()`](docs/queries.md#inspecting-generated-sql) output; SQL that is hard
+to follow suggests the feature is too complex. Features that are rarely
 used or no longer meet these criteria are deprecated in a minor release under
 the [version policy](AGENTS.md#version-and-api-policy).
 
@@ -100,7 +101,7 @@ the [version policy](AGENTS.md#version-and-api-policy).
 
 - `src/index.ts` – Public entry point that re-exports constructors, types, and helpers.
 - `src/lib/` – Core implementation (connection management, manifests, query builder, filters, revision system, schema types).
-- `src/lib/query/` – Query builder internals for SQL aliases, predicates, join planning and execution, projections, and feeds.
+- `src/lib/query/` – Query builder internals for SQL aliases, predicates, join planning and execution, projections, feeds, and statement capture for `toSQL()`.
 - `setup-db-grants.sql` – Grants applied to shared environments.
 
 ## Releases

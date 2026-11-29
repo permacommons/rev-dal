@@ -354,6 +354,15 @@ export type SelectableData<TData, TInstance> = TData &
   (TInstance extends { newRevision: unknown } ? RevisionFieldMap : Record<never, never>);
 
 /** A terminal query returning plain, shallowly frozen rows rather than models. */
+/**
+ * A statement as rev-dal sends it to PostgreSQL: the SQL text and its bound
+ * parameter values. Returned by `toSQL()`.
+ */
+export interface SqlStatement {
+  readonly text: string;
+  readonly params: readonly unknown[];
+}
+
 export interface ProjectedQuery<Row> extends PromiseLike<Readonly<Row>[]> {
   run(): Promise<Readonly<Row>[]>;
   first(): Promise<Readonly<Row> | null>;
@@ -869,6 +878,12 @@ export interface FilterWhereQueryBuilder<
   >;
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
+  /**
+   * Return the statement a terminal method would send, without sending it.
+   * The callback receives a copy of this query; without one, the statement is
+   * the one `run()` would send.
+   */
+  toSQL(execute?: (query: this) => unknown): Promise<SqlStatement>;
   withTransaction(transaction: PoolClient): this;
   forUpdate(options?: RowLockOptions): this;
   count(): Promise<number>;

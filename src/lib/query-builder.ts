@@ -23,6 +23,7 @@ import type {
 } from './model-types.js';
 import type { SqlTableReference } from './query/aliases.js';
 import { SqlAliases, sqlTableReference } from './query/aliases.js';
+import { captureStatement, type StatementCapture } from './query/capture.js';
 import { assertClaimKey, buildClaimUpdate } from './query/claim-update.js';
 import { buildDistinctOn } from './query/distinct-on.js';
 import { runCompositeFeed } from './query/feed.js';
@@ -287,6 +288,8 @@ class QueryBuilder<
   _transaction?: QueryExecutor;
   _forUpdate = false;
   _skipLocked = false;
+  /** Set on a copy made by `toSQL()`: statements are recorded, not sent. */
+  _capture?: StatementCapture;
 
   constructor(
     modelClass: QueryModel<TData, TVirtual, TInstance, TRelations>,
@@ -884,8 +887,49 @@ class QueryBuilder<
     params?: unknown[],
     transaction: QueryExecutor | null | undefined = this._transaction
   ) {
-    if (this._forUpdate) await assertActiveTransaction(transaction ?? undefined);
+    if (this._forUpdate) {
+      // Checking that the transaction is active queries the database, which
+      // toSQL() does not do; the client must still be supplied.
+      if (!this._capture) await assertActiveTransaction(transaction ?? undefined);
+      else if (!transaction) throw new TypeError('forUpdate() requires an active transaction.');
+    }
+    return this._execute<TRow>(sql, params, transaction);
+  }
+
+  /**
+   * Send a statement, or record it when this builder is a `toSQL()` copy.
+   * @internal
+   */
+  async _execute<TRow extends JsonObject = JsonObject>(
+    sql: string,
+    params: unknown[] | undefined,
+    transaction: QueryExecutor | null | undefined
+  ) {
+    if (this._capture) captureStatement(this._capture, sql, params);
     return this.dal.query<TRow>(sql, params, transaction);
+  }
+
+  /**
+   * Copy this builder so a terminal method can run on the copy without
+   * changing this builder's state.
+   * @internal
+   */
+  _fork(): this {
+    const fork = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+    fork._select = [...this._select];
+    fork._where = [...this._where];
+    fork._joins = [...this._joins];
+    fork._orderBy = [...this._orderBy];
+    fork._distinctOn = [...this._distinctOn];
+    fork._params = [...this._params];
+    fork._includeSensitive = [...this._includeSensitive];
+    fork._groupBy = [...this._groupBy];
+    if (this._joinSpecs) fork._joinSpecs = [...this._joinSpecs];
+    if (this._simpleJoins) fork._simpleJoins = { ...this._simpleJoins };
+    if (this._joinedTargets) fork._joinedTargets = { ...this._joinedTargets };
+    if (this._complexJoins) fork._complexJoins = { ...this._complexJoins };
+    if (this._aliases) fork._aliases = this._aliases.copy();
+    return fork;
   }
 
   async _runRows(extraColumns: Record<string, string> = {}) {
@@ -1746,7 +1790,8 @@ class QueryBuilder<
     } else {
       params.push(limit);
       const identity = this._persistedField('id', 'limited update').column;
-      await assertClaimKey(this.dal, this.tableName, identity, transaction);
+      // The key check queries the catalog; toSQL() skips it.
+      if (!this._capture) await assertClaimKey(this.dal, this.tableName, identity, transaction);
       sql = buildClaimUpdate({
         table,
         lockTarget: quoteIdentifier(effectivePostgresIdentifier(this.tableName)),
@@ -1765,7 +1810,7 @@ class QueryBuilder<
       const result =
         limit === null
           ? await this._query(sql, params, transaction)
-          : await this.dal.query(sql, params, transaction);
+          : await this._execute(sql, params, transaction);
       return {
         rowCount: result.rowCount ?? 0,
         rows: result.rows.map(row => Object.freeze(read(row))),

@@ -32,7 +32,9 @@ import type {
   RevisionPerDocumentOptions,
   RowLockOptions,
   SelectableData,
+  SqlStatement,
 } from './model-types.js';
+import { collectStatement, type StatementCapture } from './query/capture.js';
 import QueryBuilder, {
   type ModelCorrelationOptions,
   normalizeSortDirection,
@@ -576,6 +578,38 @@ class FilterWhereBuilder<
   async deleteById(id: string, options: DeleteOptions = {}): Promise<number> {
     this._builder._addWhereCondition('id', '=', id);
     return this.delete(options);
+  }
+
+  /**
+   * Return the statement a terminal method would send, without sending it.
+   * The callback receives a copy of this query and runs one terminal method on
+   * it; without a callback, the statement is the one `run()` would send. This
+   * query is left unchanged.
+   *
+   * @param execute Runs a terminal method on the copy it receives.
+   */
+  async toSQL(execute?: (query: this) => unknown): Promise<SqlStatement> {
+    const fork = this._fork();
+    const capture: StatementCapture = {};
+    fork._builder._capture = capture;
+    return collectStatement(capture, () => (execute ? execute(fork) : fork.run()));
+  }
+
+  /**
+   * Copy this query, including its revision scope, for {@link toSQL}.
+   */
+  private _fork(): this {
+    const fork = new (
+      this.constructor as new (
+        builder: QueryBuilder<TData, TVirtual, TInstance, TRelations>,
+        hasRevisions: boolean
+      ) => this
+    )(this._builder._fork(), this._hasRevisions);
+    fork._includeDeleted = this._includeDeleted;
+    fork._includeStale = this._includeStale;
+    fork._revisionFiltersApplied = this._revisionFiltersApplied;
+    fork._revisionScope = [...this._revisionScope];
+    return fork;
   }
 
   then<TResult1 = TInstance[], TResult2 = never>(
