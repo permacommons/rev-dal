@@ -189,6 +189,7 @@ export function addSimpleJoin(
     QueryBuilder,
     | '_simpleJoins'
     | '_joinedTargets'
+    | '_complexJoins'
     | '_getJoinInfo'
     | 'tableName'
     | '_inlineJoinConflict'
@@ -223,6 +224,12 @@ export function addSimpleJoin(
 
   // Mark this relation for result processing
   (builder._simpleJoins ??= Object.create(null))[relationName] = joinInfo;
+  // An inline to-one join provides the same data as an earlier default batch
+  // load. Keep explicit _apply callbacks, which can change the loaded result.
+  const batch = builder._complexJoins?.[relationName];
+  if (joinInfo.cardinality === 'one' && batch && !batch._apply) {
+    delete builder._complexJoins?.[relationName];
+  }
   return target;
 }
 

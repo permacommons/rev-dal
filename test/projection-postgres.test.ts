@@ -235,6 +235,7 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
     assert.deepEqual(
       await threads
         .filterWhere({})
+        .getJoin({ parent: true })
         .distinctOn('parent.categoryId')
         .orderBy('parent.categoryId')
         .whereRelated('parent', 'id', 'c')
@@ -263,6 +264,17 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
         { id: '2', thread: { categoryId: 'news' }, otherThread: { categoryId: 'support' } },
         { id: '4', thread: { categoryId: 'support' }, otherThread: { categoryId: 'news' } },
       ]
+    );
+
+    assert.throws(
+      () =>
+        threads
+          .filterWhere({})
+          .getJoin({ parent: { _apply: builder => builder.filterWhere({ id: 'c' }) } })
+          .distinctOn('parent.categoryId')
+          .orderBy('parent.categoryId')
+          .select('id'),
+      /cannot be combined with getJoin/
     );
 
     const byThread = await comments
