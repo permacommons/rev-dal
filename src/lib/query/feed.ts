@@ -65,15 +65,14 @@ export async function runCompositeFeed<
   const tieAlias = results.add(`${tie}::text`);
   const { rows, metadata } = await snapshot._runRows(results.expressions);
   const hasMore = rows.length > limit;
-  const last = metadata[limit - 1];
+  const last = metadata[Math.min(rows.length, limit) - 1];
+  const lastCursor = last
+    ? { timestamp: String(last[timestampAlias]), tieBreaker: String(last[tieAlias]) }
+    : undefined;
   return {
     rows: hasMore ? rows.slice(0, limit) : rows,
     hasMore,
-    nextCursor: hasMore
-      ? {
-          timestamp: String(last[timestampAlias]),
-          tieBreaker: String(last[tieAlias]),
-        }
-      : undefined,
+    nextCursor: hasMore ? lastCursor : undefined,
+    lastCursor,
   };
 }

@@ -53,6 +53,12 @@ export interface CompositeFeedCursor {
   tieBreaker: string;
 }
 
+export interface CompositeFeedPage<TInstance>
+  extends ChronologicalFeedPage<CompositeFeedCursor, TInstance> {
+  /** Lossless cursor for the last returned row, including on the final page. */
+  lastCursor?: CompositeFeedCursor;
+}
+
 export type CompositeFeedOptions<
   TData extends JsonObject,
   K extends Extract<DateKeys<TData>, string>,
@@ -725,7 +731,7 @@ export interface FilterWhereQueryBuilder<
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
   chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: CompositeFeedOptions<TData, K>
-  ): Promise<ChronologicalFeedPage<CompositeFeedCursor, TInstance>>;
+  ): Promise<CompositeFeedPage<TInstance>>;
   chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;

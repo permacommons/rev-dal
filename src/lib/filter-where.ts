@@ -16,6 +16,7 @@ import type {
   ChronologicalFeedPage,
   CompositeFeedCursor,
   CompositeFeedOptions,
+  CompositeFeedPage,
   DateKeys,
   DeleteOptions,
   FilterWhereJoinSpec,
@@ -321,7 +322,7 @@ class FilterWhereBuilder<
    */
   async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: CompositeFeedOptions<TData, K>
-  ): Promise<ChronologicalFeedPage<CompositeFeedCursor, TInstance>>;
+  ): Promise<CompositeFeedPage<TInstance>>;
   async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;

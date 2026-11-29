@@ -200,6 +200,11 @@ const page = await Change.filterWhere({}).chronologicalFeed({
 });
 ```
 
+`nextCursor` is available while more rows exist in the requested direction.
+Every non-empty composite page also provides `lastCursor`, including the
+final page. For an ascending feed, save it and pass it back as `cursor` to poll
+for new rows. An empty page has no cursor, so keep the previous one.
+
 Omitting `tieBreaker` uses the original single-field cursor API.
 
 Composite feeds reject all inline joins, including those introduced by

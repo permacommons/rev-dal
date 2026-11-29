@@ -359,6 +359,8 @@ test('composite chronological feed traverses timestamp ties and microseconds in 
       assert.equal(page.rows.length, 1);
       labels.push(page.rows[0].label);
       assert.equal(page.hasMore, i < 3);
+      assert.equal(page.lastCursor?.tieBreaker, page.rows[0].id);
+      if (page.hasMore) assert.deepEqual(page.lastCursor, page.nextCursor);
       cursor = page.nextCursor;
       if (i < 3) assert.match(cursor?.timestamp ?? '', /\.12345[678]/);
     }
@@ -366,6 +368,38 @@ test('composite chronological feed traverses timestamp ties and microseconds in 
     assert.deepEqual(labels, direction === 'ASC' ? expected : expected.reverse());
     assert.equal(cursor, undefined);
   }
+});
+
+test('a composite feed can resume a partial final page without repeating its last row', async () => {
+  const table = fixture.getTableName('labels');
+  await fixture.dal.query(
+    `INSERT INTO ${table} (label, created_at) VALUES ('original', '2026-01-01 00:00:00.123456Z')`
+  );
+  const read = (cursor?: CompositeFeedCursor) =>
+    fixture.models.labels.filterWhere({}).chronologicalFeed({
+      cursorField: 'createdAt',
+      tieBreaker: 'id',
+      direction: 'ASC',
+      limit: 5,
+      cursor,
+    });
+
+  const final = await read();
+  assert.equal(final.hasMore, false);
+  assert.equal(final.nextCursor, undefined);
+  assert.match(final.lastCursor?.timestamp ?? '', /\.123456/);
+  const empty = await read(final.lastCursor);
+  assert.deepEqual(empty.rows, []);
+  assert.equal(empty.lastCursor, undefined);
+
+  await fixture.dal.query(
+    `INSERT INTO ${table} (label, created_at) VALUES ('new', '2026-01-01 00:00:00.123457Z')`
+  );
+  const resumed = await read(final.lastCursor);
+  assert.deepEqual(
+    resumed.rows.map(row => row.label),
+    ['new']
+  );
 });
 
 test('composite feeds reject to-many joins that duplicate root rows', async () => {
