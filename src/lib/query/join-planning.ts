@@ -468,3 +468,13 @@ export function getRelatedModel(
 
   return null;
 }
+
+export function getPersistedRelationField(
+  model: Pick<typeof Model, 'schema' | '_getDbFieldName'> | null,
+  field: string
+) {
+  if (!model || !Object.hasOwn(model.schema, field)) return undefined;
+  const definition = model.schema[field];
+  if (definition.isVirtual) return undefined;
+  return { definition, column: model._getDbFieldName(field) };
+}

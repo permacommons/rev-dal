@@ -56,6 +56,7 @@ import {
   aliasAllocator,
   buildJoinedTarget,
   getJoinInfo,
+  getPersistedRelationField,
   getRelatedModel,
   getTableName,
   inlineJoinConflict,
@@ -675,17 +676,11 @@ class QueryBuilder<
     join = this._getJoinInfo(relation)
   ): string | undefined {
     if (join?.cardinality !== 'one') return undefined;
-    const target = this._getRelatedModel(relation, join);
-    if (!target || !Object.hasOwn(target.schema, field) || target.schema[field].isVirtual) {
-      return undefined;
-    }
+    const persisted = getPersistedRelationField(this._getRelatedModel(relation, join), field);
+    if (!persisted) return undefined;
 
     const joined = this._addSimpleJoin(relation, Object.keys(this._simpleJoins ?? {}).length);
-    return columnReference(
-      target._getDbFieldName(field),
-      'configured-identifier',
-      joined!.reference
-    );
+    return columnReference(persisted.column, 'configured-identifier', joined!.reference);
   }
 
   /**
@@ -1384,8 +1379,14 @@ class QueryBuilder<
     }
 
     const joined = this._addSimpleJoin(relationName);
-    const column = `${joined!.reference}.${this._normalizeColumnName(field)}`;
-    this._addWhereCondition(column, operator, value);
+    const persisted = getPersistedRelationField(
+      this._getRelatedModel(relationName, joinInfo),
+      field
+    );
+    const column = persisted
+      ? columnReference(persisted.column, 'configured-identifier')
+      : this._normalizeColumnName(field);
+    this._addWhereCondition(column, operator, value, { table: joined!.reference });
     return this;
   }
 
@@ -1437,6 +1438,11 @@ class QueryBuilder<
     const dotIndex = field.indexOf('.');
     if (dotIndex === -1) {
       return { table: null, column: field };
+    }
+
+    const parts = configuredIdentifierParts(field);
+    if (parts) {
+      return { table: parts.slice(0, -1).join('.') || null, column: parts.at(-1)! };
     }
 
     const table = field.slice(0, dotIndex);

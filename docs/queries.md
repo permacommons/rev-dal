@@ -202,7 +202,9 @@ in `distinctOn()`. Use the same path in `orderBy()` or pass the relation and
 field separately to `orderByRelation()`. If the relation name matches the root
 table name, `orderBy('table.field')` refers to the root and
 `orderByRelation()` targets the relation. The left join gives missing relations
-a null grouping key. For revision history across documents, see
+a null grouping key. Use the related model's field name in
+`whereRelated()` to filter by a mapped column on the same join.
+For revision history across documents, see
 [selecting one revision per document](revisions.md#selecting-one-revision-per-document).
 
 ### Composite chronological cursors

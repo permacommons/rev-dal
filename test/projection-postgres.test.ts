@@ -155,7 +155,7 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
       {
         name: 'threads',
         create: table =>
-          `CREATE TABLE ${table} (id text PRIMARY KEY, category_key text NOT NULL, parent_id text)`,
+          `CREATE TABLE ${table} (id text PRIMARY KEY, "category.key" text NOT NULL, parent_id text)`,
       },
       {
         name: 'comments',
@@ -170,7 +170,7 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
         name: 'threads',
         hasRevisions: false,
         schema: { id: types.string(), categoryId: types.string(), parentId: types.string() },
-        camelToSnake: { categoryId: 'category_key', parentId: 'parent_id' },
+        camelToSnake: { categoryId: '"category.key"', parentId: 'parent_id' },
         options: {
           relations: [
             { name: 'parent', targetTable: 'threads', sourceKey: 'parentId', cardinality: 'one' },
@@ -260,7 +260,7 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
         .getJoin({ threads: true })
         .distinctOn('threads.categoryId')
         .orderByRelation('threads', 'categoryId')
-        .whereRelated('threads', 'id', 'c')
+        .whereRelated('threads', 'categoryId', 'support')
         .orderBy('id')
         .selectRelated({ fields: ['id'], relations: { threads: { fields: ['categoryId'] } } }),
       [{ id: 'a', threads: { categoryId: 'support' } }]

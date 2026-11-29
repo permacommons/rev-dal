@@ -4,6 +4,7 @@ import type { JsonObject, ProjectedQuery } from '../model-types.js';
 import type { QueryBuilder } from '../query-builder.js';
 import { columnReference } from '../sql-identifiers.js';
 import { SqlResultColumns } from '../sql-results.js';
+import { getPersistedRelationField } from './join-planning.js';
 
 /** Compile an independent, terminal projection without model hydration. */
 export function project(
@@ -79,18 +80,18 @@ export function projectRelations(
 
     const marker = results.add(`(${present})`);
     const readFields = results.select(selection.fields, field => {
-      const definition = Object.hasOwn(target.schema, field) ? target.schema[field] : undefined;
-      if (!definition || definition.isVirtual) {
+      const persisted = getPersistedRelationField(target, field);
+      if (!persisted) {
         throw new TypeError(
           `selectRelated() requires a persisted field on '${name}'; received '${field}'.`
         );
       }
-      if (definition.isSensitive && !selection.includeSensitive?.includes(field)) {
+      if (persisted.definition.isSensitive && !selection.includeSensitive?.includes(field)) {
         throw new TypeError(
           `Selecting '${name}.${field}' requires the relation's includeSensitive option.`
         );
       }
-      return columnReference(target._getDbFieldName(field), 'configured-identifier', reference);
+      return columnReference(persisted.column, 'configured-identifier', reference);
     });
     return {
       name,
