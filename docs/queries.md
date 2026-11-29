@@ -354,7 +354,8 @@ In a `getJoin()` relation's `_apply` callback, use `filterWhere()` for
 persisted fields and `revisionData()` for revision metadata. The callback's
 `ops` provides the same comparison operators as a root query. Declare a typed
 relation target in the manifest to check field names and predicate values.
-Declare `hasRevisions: true` on revisioned relations. `includeStale()` includes
+Relations to revisioned targets apply revision guards (see
+[Relation Definition](models.md#relation-definition)). `includeStale()` includes
 archived rows and `includeDeleted()` includes deleted rows. Each option
 controls its own guard.
 
@@ -450,7 +451,8 @@ The relation must be defined in your model's manifest with a target model regist
 on the DAL. For many-to-many relations, provide a `through` object specifying the
 junction table and its `sourceForeignKey` and `targetForeignKey` columns. For direct
 relations, `targetKey` identifies the target field matched against the supplied
-source values. Set `hasRevisions` for revision-aware filtering in either case.
+source values. Revision guards follow the relation's `hasRevisions` setting, as
+described in [Relation Definition](models.md#relation-definition).
 
 For example, a user's direct `posts` relation can use `sourceKey: 'id'` and
 `targetKey: 'authorID'`. Calling `User.loadManyRelated('posts', userIds)` returns
@@ -485,7 +487,7 @@ const reviewManifest = {
 
 - **Empty input**: Returns empty `Map` when given `[]`
 - **No matches**: Returns empty `Map` when no associations exist
-- **Deleted records**: Automatically excludes soft-deleted related records when `hasRevisions: true`
+- **Deleted records**: Excludes archived and deleted related records when the relation applies revision guards
 - **Sensitive fields**: Excluded from loaded records, as with inline joins
 - **Type safety**: Results are typed as `Map<string, ModelInstance<JsonObject, JsonObject>[]>`, requiring a cast to the specific target type when needed
 

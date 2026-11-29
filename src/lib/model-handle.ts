@@ -16,18 +16,28 @@ type BootstrapModule = {
 type BootstrapResolver = () => BootstrapModule;
 
 // Handles are proxies whose property reads go through the bootstrap resolver,
-// so their table names are tracked here, keyed by the proxy itself.
-const handleTableNames = new WeakMap<object, string>();
+// so what is known about their target (its table name and, for handles created
+// from a manifest, whether it has revisions) is tracked here, keyed by the
+// proxy itself.
+type ModelHandleInfo = { tableName: string; hasRevisions?: boolean };
+const handleInfo = new WeakMap<object, ModelHandleInfo>();
 
 /**
  * Record the table name a model handle refers to, so DAL instances can resolve
  * it without consulting the bootstrap resolver.
  * @param handle Proxy returned to callers.
  * @param tableName Manifest table name or registry key.
+ * @param options.hasRevisions Whether the target manifest has revisions, when known.
  * @internal
  */
-export function registerModelHandle(handle: object, tableName: string): void {
-  handleTableNames.set(handle, tableName);
+export function registerModelHandle(
+  handle: object,
+  tableName: string,
+  options: { hasRevisions?: boolean } = {}
+): void {
+  const info: ModelHandleInfo = { tableName };
+  if (options.hasRevisions !== undefined) info.hasRevisions = options.hasRevisions;
+  handleInfo.set(handle, info);
 }
 
 /**
@@ -38,10 +48,25 @@ export function registerModelHandle(handle: object, tableName: string): void {
  * @internal
  */
 export function getModelHandleTableName(value: unknown): string | undefined {
+  return getModelHandleInfo(value)?.tableName;
+}
+
+/**
+ * Return whether the model a handle refers to has revisions, without touching
+ * its proxy traps.
+ * @param value Candidate handle.
+ * @returns The target manifest's `hasRevisions`, or undefined when unknown.
+ * @internal
+ */
+export function getModelHandleHasRevisions(value: unknown): boolean | undefined {
+  return getModelHandleInfo(value)?.hasRevisions;
+}
+
+function getModelHandleInfo(value: unknown): ModelHandleInfo | undefined {
   if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
     return undefined;
   }
-  return handleTableNames.get(value);
+  return handleInfo.get(value);
 }
 
 let bootstrapResolver: BootstrapResolver = () => {
@@ -247,6 +272,9 @@ export function referenceModel<
     resolvedMethods,
     resolvedProperties
   );
+  registerModelHandle(handle, manifest.tableName, {
+    hasRevisions: Boolean(manifest.hasRevisions),
+  });
 
   return handle as InferConstructor<Manifest> & Methods & Properties;
 }

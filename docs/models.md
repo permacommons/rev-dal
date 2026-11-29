@@ -203,7 +203,7 @@ interface RelationDefinition {
   sourceKey?: string;               // Column on this model (default: 'id')
   targetKey?: string;               // Column on target model (default: 'id')
   cardinality?: 'one' | 'many';     // Affects join strategy when using `true`
-  hasRevisions?: boolean;           // Apply revision guards to joined records
+  hasRevisions?: boolean;           // Revision guards on the target (default below)
   through?: {                       // For many-to-many via junction table
     table: string;
     sourceForeignKey?: string;
@@ -215,6 +215,19 @@ interface RelationDefinition {
 A `target()` callback can return a handle from `referenceModel()` or
 `defineModel()`. The source manifest can initialize before the target model is
 registered. When supplied, `targetTable` provides the table name directly.
+
+`hasRevisions` controls whether queries through the relation see only current
+target rows: `_old_rev_of IS NULL` and not deleted. It applies to inline joins,
+`whereRelated()`, `relation.field` paths in `orderBy()` and `distinctOn()`,
+`getJoin()` batch loads, and `loadManyRelated()`.
+
+- A relation declared with `target()` defaults it from the target manifest, so
+  a relation to a revisioned model is guarded unless it sets
+  `hasRevisions: false` to join all revisions.
+- Declaring `hasRevisions: true` for a target manifest without revisions throws
+  when the model initializes.
+- A relation given `targetTable` has no manifest to default from, so it is
+  guarded only when it declares `hasRevisions: true`.
 
 Example with a many-to-many relation:
 

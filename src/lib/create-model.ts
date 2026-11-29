@@ -1,5 +1,6 @@
 import { createFilterWhereStatics } from './filter-where.js';
 import {
+  getModelHandleHasRevisions,
   getModelHandleTableName,
   getRegisteredModel,
   registerModelHandle,
@@ -14,7 +15,7 @@ import type {
   ManifestVirtualFields,
   ModelManifest,
 } from './model-manifest.js';
-import { getAllManifests, registerManifest } from './model-registry.js';
+import { getAllManifests, getManifest, registerManifest } from './model-registry.js';
 import type { DataAccessLayer, InstanceMethod, JsonObject } from './model-types.js';
 
 const filterWhereStaticsByTable = new Map<string, ReturnType<typeof createFilterWhereStatics>>();
@@ -67,7 +68,8 @@ function initializeFromManifest<Manifest extends ModelManifest>(
   type Virtual = ManifestVirtualFields<Manifest>;
   type Instance = InferInstance<Manifest>;
 
-  // Extract relation definitions, resolving target functions to targetTable strings
+  // Extract relation definitions, resolving target functions to targetTable
+  // strings and defaulting revision guards from the target manifest
   const relationDefinitions = manifest.relations
     ? manifest.relations.map(relation => {
         const { target, ...rest } = relation;
@@ -81,7 +83,19 @@ function initializeFromManifest<Manifest extends ModelManifest>(
             `Relation '${rest.name}' target() must return a model with a table name.`
           );
         }
-        return { ...rest, targetTable };
+
+        const targetHasRevisions =
+          getModelHandleHasRevisions(targetModel) ?? getManifest(targetTable)?.hasRevisions;
+        if (rest.hasRevisions === true && targetHasRevisions === false) {
+          throw new TypeError(
+            `Relation '${rest.name}' on '${manifest.tableName}' declares hasRevisions: true, ` +
+              `but its target '${targetTable}' has no revisions.`
+          );
+        }
+        const hasRevisions = rest.hasRevisions ?? targetHasRevisions;
+        return hasRevisions === undefined
+          ? { ...rest, targetTable }
+          : { ...rest, targetTable, hasRevisions };
       })
     : null;
 
@@ -236,7 +250,9 @@ export function createModelProxy<Manifest extends ModelManifest>(
     },
   });
 
-  registerModelHandle(proxy, manifest.tableName);
+  registerModelHandle(proxy, manifest.tableName, {
+    hasRevisions: Boolean(manifest.hasRevisions),
+  });
   return proxy;
 }
 
