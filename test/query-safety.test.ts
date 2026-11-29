@@ -334,6 +334,57 @@ test('whereExists uses the same configured mixed-case root table reference as FR
   assert.equal(rows.length, 1);
 });
 
+test('revisionPerDocument selects earliest and latest revisions across full document history', async () => {
+  const pages = fixture.models.revisions;
+  const document = randomUUID();
+  const other = randomUUID();
+  const archived = randomUUID();
+  const tied = randomUUID();
+  await fixture.dal.query(
+    `INSERT INTO ${pages.tableName} (id, title, _rev_user, _rev_date, _rev_id, _old_rev_of, _rev_deleted)
+     VALUES ($1, 'current', $5, '2026-01-02', gen_random_uuid(), NULL, true),
+            ($2, 'other', $5, '2026-01-01', gen_random_uuid(), NULL, false),
+            ($3, 'original', $5, '2026-01-01', '00000000-0000-4000-8000-000000000001', $1, false),
+            ($4, 'tied', $5, '2026-01-01', '00000000-0000-4000-8000-000000000002', $1, false)`,
+    [document, other, archived, tied, testUser.id]
+  );
+
+  const query = pages.filterWhere({});
+  assert.deepEqual(await query.select('id'), [{ id: other }]);
+  assert.deepEqual(
+    await query.revisionPerDocument({ documentIds: [document] }).select('id', '_oldRevOf', 'title'),
+    [{ id: archived, _oldRevOf: document, title: 'original' }]
+  );
+
+  const latest = await pages
+    .filterWhere({})
+    .revisionPerDocument({ order: 'last' })
+    .select('id', 'title');
+  assert.deepEqual(
+    new Map(latest.map(row => [row.id, row.title])),
+    new Map([
+      [document, 'current'],
+      [other, 'other'],
+    ])
+  );
+  assert.deepEqual(
+    await pages
+      .filterWhere({})
+      .revisionData({ _revDeleted: false })
+      .revisionPerDocument({ order: 'last', documentIds: [document] })
+      .select('id'),
+    [{ id: tied }]
+  );
+  assert.deepEqual(
+    await pages.filterWhere({}).revisionPerDocument({ documentIds: [] }).select('id'),
+    []
+  );
+  assert.throws(
+    () => fixture.models.labels.filterWhere({}).revisionPerDocument(),
+    /revisioned model/
+  );
+});
+
 test('composite chronological feed traverses timestamp ties and microseconds in both directions', async () => {
   const table = fixture.getTableName('labels');
   await fixture.dal.query(`

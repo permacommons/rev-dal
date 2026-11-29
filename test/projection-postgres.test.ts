@@ -148,6 +148,101 @@ test('to-one projections retain root order, pagination, left joins and field opt
   }
 });
 
+test('DISTINCT ON selects one projected row per joined group with deterministic ties', async () => {
+  const fixture = await createPostgresFixture({
+    schemaPrefix: 'rev_dal_distinct_on',
+    tableDefs: [
+      {
+        name: 'threads',
+        create: table => `CREATE TABLE ${table} (id text PRIMARY KEY, category_key text NOT NULL)`,
+      },
+      {
+        name: 'comments',
+        create: table => `CREATE TABLE ${table} (
+          id text PRIMARY KEY, thread_id text NOT NULL, created_at timestamptz NOT NULL
+        )`,
+      },
+    ],
+    modelDefs: [
+      {
+        name: 'threads',
+        hasRevisions: false,
+        schema: { id: types.string(), categoryId: types.string() },
+        camelToSnake: { categoryId: 'category_key' },
+      },
+      {
+        name: 'comments',
+        hasRevisions: false,
+        schema: { id: types.string(), threadId: types.string(), createdAt: types.date() },
+        camelToSnake: { threadId: 'thread_id', createdAt: 'created_at' },
+        options: {
+          relations: [
+            { name: 'thread', targetTable: 'threads', sourceKey: 'threadId', cardinality: 'one' },
+          ],
+        },
+      },
+    ],
+  });
+  try {
+    const { threads, comments } = fixture.models;
+    await fixture.dal.query(
+      `INSERT INTO ${threads.tableName} VALUES ('a', 'news'), ('b', 'news'), ('c', 'support')`
+    );
+    await fixture.dal.query(`INSERT INTO ${comments.tableName} VALUES
+      ('1', 'a', '2026-01-01'), ('2', 'a', '2026-01-02'), ('3', 'b', '2026-01-02'), ('4', 'c', '2026-01-01')`);
+
+    const latest = comments
+      .filterWhere({})
+      .distinctOn('thread.categoryId')
+      .orderBy('thread.categoryId')
+      .orderBy('createdAt', 'DESC')
+      .orderBy('id', 'DESC');
+    assert.deepEqual(await latest.select('id'), [{ id: '3' }, { id: '4' }]);
+    assert.deepEqual(
+      await latest.selectRelated({
+        fields: ['id'],
+        relations: { thread: { fields: ['categoryId'] } },
+      }),
+      [
+        { id: '3', thread: { categoryId: 'news' } },
+        { id: '4', thread: { categoryId: 'support' } },
+      ]
+    );
+
+    const byThread = await comments
+      .filterWhere({})
+      .distinctOn('threadId')
+      .orderBy('threadId')
+      .orderBy('createdAt', 'DESC')
+      .select('id');
+    assert.deepEqual(byThread, [{ id: '2' }, { id: '3' }, { id: '4' }]);
+    assert.throws(
+      () => comments.filterWhere({}).distinctOn('threadId').orderBy('createdAt').select('id'),
+      /ORDER BY must begin/
+    );
+    assert.throws(
+      () => comments.filterWhere({}).distinctOn('threadId').select('id'),
+      /ORDER BY must begin/
+    );
+    assert.throws(
+      () =>
+        comments
+          .filterWhere({})
+          .distinctOn('threadId')
+          .orderBy('threadId')
+          .forUpdate()
+          .select('id'),
+      /row locks/
+    );
+    await assert.rejects(
+      comments.filterWhere({ threadId: 'a' }).distinctOn('threadId').update({ threadId: 'b' }),
+      /cannot be combined with DISTINCT ON/
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test('projection reads mapped revision metadata and JSON from PostgreSQL without bodies', async () => {
   const fixture = await createPostgresFixture({
     schemaPrefix: 'rev_dal_projection',

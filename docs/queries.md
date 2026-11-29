@@ -178,6 +178,30 @@ relation is a plain object containing only its selected fields, or `null` if
 the left join has no match. Sensitive fields require `includeSensitive()` on
 the root or the `includeSensitive` list in the relevant relation selection.
 
+### Selecting the first row in each group
+
+Use `distinctOn(...fields)` to select one row per combination of persisted field
+values. Start `orderBy()` with the grouping fields, then add the sort order
+that picks a winner in each group. Finish with a unique field to break ties.
+Grouping fields can be omitted from the projection.
+
+```typescript
+const latest = await ForumComment.filterWhere({})
+  .distinctOn('thread.category')
+  .orderBy('thread.category')
+  .orderBy('createdAt', 'DESC')
+  .orderBy('id', 'DESC')
+  .selectRelated({
+    fields: ['id', 'createdAt'],
+    relations: { thread: { fields: ['category'] } },
+  });
+```
+
+A declared to-one relation can supply a grouping field using `relation.field`
+in both `distinctOn()` and `orderBy()`. It uses a left join, so missing
+relations have a null grouping key. For revision history across documents, see
+[selecting one revision per document](revisions.md#selecting-one-revision-per-document).
+
 ### Composite chronological cursors
 
 For feeds whose timestamps can tie or have microseconds, pass a persisted,

@@ -407,6 +407,22 @@ export interface ModelViewFetchOptions<
   configure?: (builder: ModelViewBuilder<TData, TVirtual, TInstance, TRelations>) => void;
 }
 
+/**
+ * Select the earliest or latest matching revision for each document.
+ */
+export interface RevisionPerDocumentOptions {
+  order?: 'first' | 'last';
+  documentIds?: readonly string[];
+}
+
+type DistinctOnField<Root, Relations extends string, Related> =
+  | Extract<keyof Root, string>
+  | {
+      [Name in Relations]: `${Name}.${Name extends keyof Related
+        ? Extract<keyof Related[Name], string>
+        : string}`;
+    }[Relations];
+
 export interface ModelQueryBuilder<
   TData extends JsonObject,
   TVirtual extends JsonObject,
@@ -423,6 +439,18 @@ export interface ModelQueryBuilder<
   getJoin(
     joinSpec: FilterWhereJoinSpec<TRelations>
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations>;
+  distinctOn(
+    first: DistinctOnField<
+      SelectableData<TData, TInstance>,
+      TRelations,
+      Record<TRelations, JsonObject>
+    >,
+    ...rest: DistinctOnField<
+      SelectableData<TData, TInstance>,
+      TRelations,
+      Record<TRelations, JsonObject>
+    >[]
+  ): this;
   orderBy(
     field: string,
     direction?: 'ASC' | 'DESC'
@@ -657,6 +685,11 @@ export interface FilterWhereQueryBuilder<
     revId: string,
     documentId: string
   ): FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData, TBatchData>;
+  distinctOn(
+    first: DistinctOnField<SelectableData<TData, TInstance>, TRelations, TRelationData>,
+    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelations, TRelationData>[]
+  ): this;
+  revisionPerDocument(options?: RevisionPerDocumentOptions): this;
   orderBy(
     field: Extract<keyof TData, string> | string,
     direction?: 'ASC' | 'DESC'

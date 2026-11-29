@@ -50,6 +50,22 @@ Plain.filterWhere({ id: 'page' }).update({ body: 42 });
 // @ts-expect-error Returning excludes virtual fields
 Plain.filterWhere({ id: 'page' }).update({ body: 'new' }, { returning: ['computed'] });
 
+const grouped = Notification.filterWhere({})
+  .distinctOn('actor.displayName')
+  .orderBy('actor.displayName')
+  .select('id');
+type _grouped = Expect<Equal<Awaited<typeof grouped>[number], { readonly id: string }>>;
+const earliest = Page.filterWhere({})
+  .revisionPerDocument({ order: 'first', documentIds: ['page'] })
+  .select('id', '_oldRevOf');
+type _earliest = Expect<Equal<keyof Awaited<typeof earliest>[number], 'id' | '_oldRevOf'>>;
+// @ts-expect-error At least one grouping field is required
+Page.filterWhere({}).distinctOn();
+// @ts-expect-error Virtual fields cannot be grouping keys
+Page.filterWhere({}).distinctOn('computed');
+// @ts-expect-error Related grouping fields must exist on the target
+Notification.filterWhere({}).distinctOn('actor.unknown');
+
 const Author = referenceModel({
   tableName: 'authors',
   hasRevisions: false,

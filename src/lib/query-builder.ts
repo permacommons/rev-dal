@@ -15,6 +15,7 @@ import type {
   PersistedModelData,
   ProjectedQuery,
   RevisionFieldMap,
+  RevisionPerDocumentOptions,
   RowLockOptions,
   SelectableData,
   SelectableModelData,
@@ -22,6 +23,7 @@ import type {
 import type { SqlTableReference } from './query/aliases.js';
 import { SqlAliases, sqlTableReference } from './query/aliases.js';
 import { buildClaimUpdate } from './query/claim-update.js';
+import { buildDistinctOn } from './query/distinct-on.js';
 import { runCompositeFeed } from './query/feed.js';
 import type {
   CorrelationField,
@@ -266,6 +268,7 @@ class QueryBuilder<
   _where: Predicate[];
   _joins: string[];
   _orderBy: string[];
+  _distinctOn: string[] = [];
   _limit: number | null;
   _offset: number | null;
   _params: unknown[];
@@ -593,6 +596,93 @@ class QueryBuilder<
     return this;
   }
 
+  distinctOn(...fields: [string, ...string[]]): this {
+    this._assertNoDistinctOn('distinctOn');
+    if (!fields.length) throw new TypeError('distinctOn() requires at least one field.');
+    this._distinctOn = [
+      ...new Set(
+        fields.map(field => {
+          if (typeof field !== 'string')
+            throw new TypeError('distinctOn() requires model field names.');
+          if (field.includes('.') && !Object.hasOwn(this.modelClass.schema, field)) {
+            const expression = this._relatedOrderColumn(field);
+            if (!expression) {
+              throw new TypeError(
+                `distinctOn() requires a persisted field on a to-one relation; received '${field}'.`
+              );
+            }
+            return expression;
+          }
+          const { column } = this._persistedField(field, 'distinctOn');
+          return this._rootTableReference().qualify(column);
+        })
+      ),
+    ];
+    return this;
+  }
+
+  revisionPerDocument({ order = 'first', documentIds }: RevisionPerDocumentOptions = {}): this {
+    this._assertNoDistinctOn('revisionPerDocument');
+    if (!this._hasRevisionFields()) {
+      throw new TypeError('revisionPerDocument() requires a revisioned model.');
+    }
+    if (order !== 'first' && order !== 'last') {
+      throw new TypeError("revisionPerDocument() order must be 'first' or 'last'.");
+    }
+    if (
+      documentIds !== undefined &&
+      (!Array.isArray(documentIds) || documentIds.some(id => typeof id !== 'string'))
+    ) {
+      throw new TypeError('revisionPerDocument() documentIds must be an array of strings.');
+    }
+    const root = this._rootTableReference();
+    const id = this._readableColumn('id', 'revisionPerDocument');
+    const document = `COALESCE(${root.qualify('_old_rev_of')}, ${root.qualify(id)})`;
+    this._distinctOn = [document];
+    const direction = order === 'first' ? 'ASC' : 'DESC';
+    this._orderBy = [
+      `${document} ASC`,
+      `${root.qualify('_rev_date')} ${direction}`,
+      `${root.qualify('_rev_id')} ${direction}`,
+      ...this._orderBy,
+    ];
+    if (documentIds !== undefined) {
+      this._where.push({
+        type: 'basic',
+        column: document,
+        operator: '= ANY',
+        value: [...documentIds],
+        valueTransform: placeholder => `(${placeholder})`,
+      });
+    }
+    return this;
+  }
+
+  _assertNoDistinctOn(operation: string): void {
+    if (this._distinctOn.length) {
+      throw new TypeError(`${operation}() cannot be combined with DISTINCT ON.`);
+    }
+  }
+
+  _relatedOrderColumn(path: string): string | undefined {
+    const [relation, field, ...extra] = path.split('.');
+    if (!field || extra.length || !this.modelClass.getRelation?.(relation)) return undefined;
+
+    const join = this._getJoinInfo(relation);
+    if (join?.cardinality !== 'one') return undefined;
+    const target = this._getRelatedModel(relation, join);
+    if (!target || !Object.hasOwn(target.schema, field) || target.schema[field].isVirtual) {
+      return undefined;
+    }
+
+    const joined = this._joinedTargets?.[relation] ?? this._addSimpleJoin(relation);
+    return columnReference(
+      target._getDbFieldName(field),
+      'configured-identifier',
+      joined!.reference
+    );
+  }
+
   /**
    * Add ORDER BY clause
    * @param field - Field to order by
@@ -603,7 +693,10 @@ class QueryBuilder<
     const normalizedDirection = normalizeSortDirection(direction);
     let expression = field;
     if (typeof field === 'string') {
-      if (isConfiguredIdentifier(field)) {
+      const related = field.includes('.') ? this._relatedOrderColumn(field) : undefined;
+      if (related) {
+        expression = related;
+      } else if (isConfiguredIdentifier(field)) {
         const column = this._resolveFieldName(field);
         expression = columnReference(
           String(column),
@@ -1025,6 +1118,7 @@ class QueryBuilder<
    * @returns {Promise<number>} Result count
    */
   async count(): Promise<number> {
+    this._assertNoDistinctOn('count');
     if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       const { sql, params } = this._buildCountQuery();
@@ -1055,6 +1149,7 @@ class QueryBuilder<
    * @returns Numeric aggregate result or `null` when no rows match.
    */
   async _aggregateFunction(func: 'AVG' | 'SUM' | 'MIN' | 'MAX', field: string) {
+    this._assertNoDistinctOn('average');
     if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       const column =
@@ -1095,6 +1190,7 @@ class QueryBuilder<
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options: { aggregateField?: string } = {}
   ): Promise<Map<string, number>> {
+    this._assertNoDistinctOn('aggregateGrouped');
     if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
       if (this._groupBy.length === 0) {
@@ -1155,6 +1251,7 @@ class QueryBuilder<
    * @returns Number of rows deleted
    */
   async delete(options: DeleteOptions = {}): Promise<number> {
+    this._assertNoDistinctOn('delete');
     const transaction = options.transaction ?? this._transaction;
     assertTransactionClient(transaction);
     const { sql, params } = this._buildDeleteQuery(options);
@@ -1177,6 +1274,7 @@ class QueryBuilder<
    * @returns Number of rows deleted
    */
   async deleteById(id: string, options: DeleteOptions = {}): Promise<number> {
+    this._assertNoDistinctOn('deleteById');
     const transaction = options.transaction ?? this._transaction;
     assertTransactionClient(transaction);
     const hasRevisions = this._hasRevisionFields();
@@ -1361,6 +1459,10 @@ class QueryBuilder<
    */
   _buildSelectQuery(extraColumns: Record<string, string> = {}) {
     const rootTable = this._rootTableReference();
+    const distinct = buildDistinctOn(this._distinctOn, this._orderBy, {
+      grouped: this._groupBy.length > 0,
+      locked: this._forUpdate,
+    });
     let selectClause = this._select.join(', ');
     let inlineResults:
       | {
@@ -1413,7 +1515,7 @@ class QueryBuilder<
     const extras = Object.entries(extraColumns).map(
       ([alias, expression]) => `${expression} AS ${quoteIdentifier(alias)}`
     );
-    let query = `SELECT ${[selectClause, ...extras].join(', ')} FROM ${rootTable.sql}`;
+    let query = `SELECT ${distinct}${[selectClause, ...extras].join(', ')} FROM ${rootTable.sql}`;
 
     if (this._joins.length > 0) {
       query += ' ' + this._joins.join(' ');
@@ -1545,6 +1647,7 @@ class QueryBuilder<
     data: Partial<TData>,
     options: FilteredUpdateOptions<string> = {}
   ): Promise<FilteredUpdateResult<Record<string, unknown>>> {
+    this._assertNoDistinctOn('update');
     if (this._hasRevisionFields()) {
       throw new Error('Filtered updates are not supported for revisioned models.');
     }
@@ -1633,6 +1736,7 @@ class QueryBuilder<
     amount = 1,
     options: { returning?: string[] } = {}
   ): Promise<IncrementResult<TRow>> {
+    this._assertNoDistinctOn('increment');
     if (!Number.isFinite(amount)) {
       throw new TypeError('QueryBuilder.increment amount must be a finite number.');
     }
@@ -1729,6 +1833,7 @@ class QueryBuilder<
    * @returns {Promise<Array>} Array of sampled records
    */
   async sample(count = 1): Promise<TInstance[]> {
+    this._assertNoDistinctOn('sample');
     // Add ORDER BY RANDOM() and LIMIT to get random sample
     this._orderBy = ['RANDOM()'];
     this._limit = assertRowCount(count, 'LIMIT');

@@ -12,7 +12,9 @@ export function project(
 ): ProjectedQuery<Record<string, unknown>> {
   if (!fields.length) throw new TypeError('select() requires at least one field.');
   if (
-    builder._joins.length ||
+    (builder._joins.length &&
+      (!builder._distinctOn.length ||
+        Object.values(builder._simpleJoins ?? {}).some(join => join.cardinality !== 'one'))) ||
     Object.keys(builder._complexJoins ?? {}).length ||
     builder._groupBy.length
   ) {

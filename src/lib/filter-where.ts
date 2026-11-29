@@ -28,6 +28,7 @@ import type {
   ModelInstance,
   NumericKeys,
   RevisionDataRecord,
+  RevisionPerDocumentOptions,
   RowLockOptions,
   SelectableData,
 } from './model-types.js';
@@ -75,6 +76,7 @@ class FilterWhereBuilder<
   private _includeDeleted = false;
   private _includeStale = false;
   private _revisionFiltersApplied = false;
+  private _revisionScope: Predicate[] = [];
 
   constructor(
     builder: QueryBuilder<TData, TVirtual, TInstance, TRelations>,
@@ -96,11 +98,11 @@ class FilterWhereBuilder<
     }
 
     if (!this._includeStale) {
-      this._builder._addWhereCondition('_old_rev_of', 'IS', null);
+      this._revisionScope.push(this._builder._addWhereCondition('_old_rev_of', 'IS', null));
     }
 
     if (!this._includeDeleted) {
-      this._builder._addWhereCondition('_rev_deleted', '=', false);
+      this._revisionScope.push(this._builder._addWhereCondition('_rev_deleted', '=', false));
     }
   }
 
@@ -272,6 +274,22 @@ class FilterWhereBuilder<
     return this;
   }
 
+  distinctOn(...fields: [string, ...string[]]): this {
+    this._builder.distinctOn(...fields);
+    return this;
+  }
+
+  revisionPerDocument(options?: RevisionPerDocumentOptions): this {
+    this._builder.revisionPerDocument(options);
+    this._includeStale = true;
+    this._includeDeleted = true;
+    this._builder._where = this._builder._where.filter(
+      predicate => !this._revisionScope.includes(predicate)
+    );
+    this._revisionScope = [];
+    return this;
+  }
+
   /**
    * Order results by a model column.
    *
@@ -330,6 +348,7 @@ class FilterWhereBuilder<
   async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K> | CompositeFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]> | CompositeFeedCursor, TInstance>> {
+    this._builder._assertNoDistinctOn('chronologicalFeed');
     const { cursorField, cursor, direction: rawDirection = 'DESC', limit = 10 } = options ?? {};
     const direction = normalizeSortDirection(rawDirection);
     const normalizedLimit = Math.max(0, Math.floor(limit));
