@@ -68,6 +68,34 @@ Type-level checks live under `test/types/` and are compiled with a dedicated con
 npm run test:types
 ```
 
+## Proposing query features
+
+The query builder deliberately does not cover all of SQL. Its scope and the
+alternative for everything else are described in
+[When to use SQL](docs/queries.md#when-to-use-sql). Before adding a builder
+method or option, check that all of these hold:
+
+1. **At least two independent call sites need it**, across consuming
+   applications or within one. A single query belongs in SQL.
+2. **It preserves or adds a guarantee**: revision guards, sensitive-field
+   handling, typed results, or rejection of misuse. A feature that only gives
+   a SQL construct a method name does not qualify.
+3. **It composes with existing builder state**, or rejects incompatible
+   combinations at runtime and, where practical, in the types.
+
+Issues requesting a query feature are labeled `query-builder` and should name
+the call sites, the SQL they replace, and the guarantee they gain. Requests
+outside the builder's scope are closed with a pointer to
+[When to use SQL](docs/queries.md#when-to-use-sql) rather than as `wontfix`, so
+the reasoning stays searchable under the label.
+
+Every query feature ships with type tests for its accepted inputs and
+PostgreSQL tests of its composition with relation joins, revision guards, and
+projections. The SQL it generates should be easy to read in logs; SQL that is
+hard to follow suggests the feature is too complex. Features that are rarely
+used or no longer meet these criteria are deprecated in a minor release under
+the [version policy](AGENTS.md#version-and-api-policy).
+
 ## Directory Reference
 
 - `src/index.ts` – Public entry point that re-exports constructors, types, and helpers.

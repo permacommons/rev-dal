@@ -628,3 +628,43 @@ async addFilesByIDsAndSave(this: ThingInstance, fileIDs: string[]): Promise<Thin
   return this;
 }
 ```
+
+## When to use SQL
+
+rev-dal's query builder covers queries rooted in one model: filters and
+operators, declared relations, ordering, grouping and aggregates, pagination,
+chronological feeds, row locking, and filtered updates and deletes. The
+builder applies revision guards, keeps sensitive fields out of results unless
+requested, types its results from the manifest, and rejects combinations it
+cannot run correctly. Write queries with the builder whenever it can express
+them.
+
+Use `dal.query(text, params)` for queries that combine tables in ways the
+builder does not model:
+
+- `UNION`s across models
+- `LATERAL` joins and scalar subqueries over several tables
+- recursive CTEs
+- one-off reports and maintenance statements
+
+`dal.query()` runs the statement as written, on the same connection pool and
+transaction clients as builder queries, and logs it on the same debug
+channels (see [Debug Logger](models.md#debug-logger)). It applies none of the
+builder's guarantees, so the query must handle them itself:
+
+- **Revision guards.** Add `_old_rev_of IS NULL AND _rev_deleted = false` for
+  each revisioned table whose current rows you want.
+- **Sensitive fields.** Select columns explicitly rather than `*` from tables
+  with sensitive fields.
+- **Names.** Use database column names, not manifest field names. A model's
+  `tableName` gives its table.
+- **Values.** Pass every value as a `$n` parameter; never interpolate it into
+  the text.
+- **Result types.** The `TRecord` type parameter is an assertion, not a
+  check. To get model instances from full rows, pass each row to the model's
+  `createFromRow()`.
+
+Builder methods do not accept SQL fragments. A query that needs an expression
+the builder cannot express is written entirely in SQL, so that SQL text stays
+in places where it is expected and reviewed. To propose a builder feature
+instead, see [Proposing query features](../CONTRIBUTING.md#proposing-query-features).

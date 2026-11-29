@@ -35,6 +35,12 @@ Update `TODO.md` when implementing an item listed there.
 - Reuse shared query planning and identifier resolution. Keep TypeScript's
   accepted inputs aligned with runtime behavior, and test composition with
   existing builder methods when they share query state.
+- Check new builder methods and options against
+  [Proposing query features](CONTRIBUTING.md#proposing-query-features): at least
+  two call sites, a guarantee preserved or added, and composition with existing
+  builder state. Do not accept SQL fragments in builder calls; queries outside
+  the builder's scope use `dal.query()` as described in
+  [When to use SQL](docs/queries.md#when-to-use-sql).
 - Verify changes at the affected boundary. Use
   [PostgreSQL integration tests](CONTRIBUTING.md#test-database-setup) for
   database behavior and type tests for TypeScript contracts.
