@@ -28,11 +28,23 @@ try {
     assert.ok(existsSync(join(pkgDirectory, `dist/lib/${name}.d.ts`)), `Missing types for ${name}`);
   }
   const imports = ['rev-dal', ...modules.map(name => `rev-dal/lib/${name}`)];
+  const internalModules = readdirSync(join(pkgDirectory, 'dist/lib/query'))
+    .filter(name => name.endsWith('.js'))
+    .map(name => `rev-dal/lib/query/${name.slice(0, -3)}`);
+  assert.ok(internalModules.length > 0);
   writeFileSync(
     join(directory, 'smoke.mjs'),
     `for (const name of ${JSON.stringify(imports)}) await import(name);\n` +
       `import { readFileSync } from 'node:fs';\n` +
-      `readFileSync(new URL(import.meta.resolve('rev-dal/setup-db-grants.sql')));\n`
+      `readFileSync(new URL(import.meta.resolve('rev-dal/setup-db-grants.sql')));\n` +
+      // Internal query modules ship in dist/ but are not part of the public API.
+      `for (const name of ${JSON.stringify(internalModules)}) {
+  await import(name).then(
+    () => { throw new Error(name + ' must not be exported'); },
+    error => { if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error; }
+  );
+}
+`
   );
   run('node', ['smoke.mjs'], { cwd: directory, stdio: 'inherit' });
   writeFileSync(

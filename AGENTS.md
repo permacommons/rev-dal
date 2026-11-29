@@ -65,7 +65,7 @@ changing publication configuration.
   breaking changes increment the minor version. Choose `1.0.0` explicitly when
   committing to a stable API. Afterwards use normal major/minor/patch semantics.
 - Compatibility includes runtime behavior, TypeScript declarations, all exported
-  `rev-dal/lib/*` subpaths, the SQL setup export, and database requirements.
+  `rev-dal/lib/*` subpaths (`rev-dal/lib/query/*` is internal and not exported), the SQL setup export, and database requirements.
 - Record changes and migration instructions in `releases/<version>.md`. Explain
   database or grant changes explicitly; declaring models does not migrate tables.
 - Versions, released notes, and `v<version>` tags are immutable. Fix an already

@@ -23,7 +23,7 @@ import type {
 } from './model-types.js';
 import type { SqlTableReference } from './query/aliases.js';
 import { SqlAliases, sqlTableReference } from './query/aliases.js';
-import { buildClaimUpdate } from './query/claim-update.js';
+import { assertClaimKey, buildClaimUpdate } from './query/claim-update.js';
 import { buildDistinctOn } from './query/distinct-on.js';
 import { runCompositeFeed } from './query/feed.js';
 import type {
@@ -1745,13 +1745,12 @@ class QueryBuilder<
         (returning.length ? ` RETURNING ${returning.join(', ')}` : '');
     } else {
       params.push(limit);
+      const identity = this._persistedField('id', 'limited update').column;
+      await assertClaimKey(this.dal, this.tableName, identity, transaction);
       sql = buildClaimUpdate({
         table,
         lockTarget: quoteIdentifier(effectivePostgresIdentifier(this.tableName)),
-        identityColumn: columnReference(
-          this._persistedField('id', 'limited update').column,
-          'configured-identifier'
-        ),
+        identityColumn: columnReference(identity, 'configured-identifier'),
         where: where.sql,
         orderBy: this._orderBy,
         limitPlaceholder: `$${params.length}`,

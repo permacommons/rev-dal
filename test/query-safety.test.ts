@@ -113,6 +113,10 @@ before(async () => {
         name: 'ChangeLog',
         create: (tableName: string) => `CREATE TABLE ${tableName} (id TEXT PRIMARY KEY)`,
       },
+      {
+        name: 'claim_keys',
+        create: (tableName: string) => `CREATE TABLE ${tableName} (id TEXT, label TEXT)`,
+      },
     ],
     modelDefs: [
       ...getTestModelDefinitions(),
@@ -136,6 +140,11 @@ before(async () => {
         schema: { id: types.string().uuid(4), labelId: types.string().uuid(4) },
       },
       { name: 'ChangeLog', hasRevisions: false, schema: { id: types.string() } },
+      {
+        name: 'claim_keys',
+        hasRevisions: false,
+        schema: { id: types.string(), label: types.string() },
+      },
     ],
   });
   Labels = fixture.models.labels as unknown as LabelModel;
@@ -150,7 +159,14 @@ before(async () => {
 });
 
 beforeEach(async () => {
-  await fixture.cleanupTables(['labels', 'label_children', 'revisions', 'users', 'ChangeLog']);
+  await fixture.cleanupTables([
+    'labels',
+    'label_children',
+    'revisions',
+    'users',
+    'ChangeLog',
+    'claim_keys',
+  ]);
 });
 
 after(async () => {
@@ -694,6 +710,41 @@ test('a waiting ordered claim retains the selected rows and their order after a 
       ],
     });
   });
+});
+
+test('limited updates require a non-null, immediately enforced unique id', async () => {
+  const model = fixture.models.claim_keys;
+  const table = fixture.getTableName('claim_keys');
+  await fixture.dal.query(`INSERT INTO ${table} (id, label) VALUES ('a', 'pending')`);
+  const claim = () =>
+    model.filterWhere({ label: 'pending' }).orderBy('id').limit(1).update({ label: 'claimed' });
+  const rejectsKey = async (setup: string, teardown: string) => {
+    await fixture.dal.query(setup);
+    await assert.rejects(claim(), /require '.*\.id' to be NOT NULL with a single-column/);
+    await fixture.dal.query(teardown);
+  };
+
+  await assert.rejects(claim(), /require '.*\.id' to be NOT NULL/);
+  await rejectsKey(
+    `ALTER TABLE ${table} ADD CONSTRAINT claim_keys_nullable UNIQUE (id)`,
+    `ALTER TABLE ${table} DROP CONSTRAINT claim_keys_nullable`
+  );
+  await fixture.dal.query(`ALTER TABLE ${table} ALTER COLUMN id SET NOT NULL`);
+  await rejectsKey(
+    `ALTER TABLE ${table} ADD CONSTRAINT claim_keys_deferred UNIQUE (id) DEFERRABLE`,
+    `ALTER TABLE ${table} DROP CONSTRAINT claim_keys_deferred`
+  );
+  await rejectsKey(
+    `ALTER TABLE ${table} ADD CONSTRAINT claim_keys_composite UNIQUE (id, label)`,
+    `ALTER TABLE ${table} DROP CONSTRAINT claim_keys_composite`
+  );
+  await rejectsKey(
+    `CREATE UNIQUE INDEX claim_keys_partial ON ${table} (id) WHERE label IS NOT NULL`,
+    `DROP INDEX ${fixture.getTableName('claim_keys_partial')}`
+  );
+
+  await fixture.dal.query(`ALTER TABLE ${table} ADD CONSTRAINT claim_keys_unique UNIQUE (id)`);
+  assert.equal((await claim()).rowCount, 1);
 });
 
 test('a projected FOR UPDATE read holds its lock until commit', async () => {
