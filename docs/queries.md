@@ -199,11 +199,13 @@ const latest = await ForumComment.filterWhere({})
 
 A declared to-one relation can supply a grouping field using `relation.field`
 in `distinctOn()`. Use the same path in `orderBy()` or pass the relation and
-field separately to `orderByRelation()`. If the relation name matches the root
-table name, `orderBy('table.field')` refers to the root and
-`orderByRelation()` targets the relation. The left join gives missing relations
-a null grouping key. Use the related model's field name in
-`whereRelated()` to filter by a mapped column on the same join.
+field separately to `orderByRelation()`. For a through relation,
+`orderByRelation()` defaults to the junction column. Pass
+`{ source: 'target' }` as the fourth argument to order by a modeled field on
+the to-one target. This also works when the relation name matches the root
+table name and `orderBy('table.field')` refers to the root. The left join gives
+missing relations a null grouping key. You can add a `whereRelated()` filter
+on the same relation before or after grouping.
 For revision history across documents, see
 [selecting one revision per document](revisions.md#selecting-one-revision-per-document).
 

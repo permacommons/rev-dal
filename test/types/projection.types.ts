@@ -59,6 +59,11 @@ const earliest = Page.filterWhere({})
   .revisionPerDocument({ order: 'first', documentIds: ['page'] })
   .select('id', '_oldRevOf');
 type _earliest = Expect<Equal<keyof Awaited<typeof earliest>[number], 'id' | '_oldRevOf'>>;
+// @ts-expect-error A manifest with revisions disabled cannot select revisions
+Notification.filterWhere({}).orderBy('id').revisionPerDocument();
+declare const hasRevisions: boolean;
+const DynamicPage = referenceModel({ ...manifest, hasRevisions });
+DynamicPage.filterWhere({}).revisionPerDocument();
 // @ts-expect-error At least one grouping field is required
 Page.filterWhere({}).distinctOn();
 // @ts-expect-error Virtual fields cannot be grouping keys

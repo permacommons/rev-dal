@@ -233,7 +233,8 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
         ExtractInstanceMethods<Manifest>,
       InferRelationNames<Manifest>,
       InferToOneData<Manifest>,
-      InferBatchData<Manifest>
+      InferBatchData<Manifest>,
+      Manifest['hasRevisions']
     > &
       ExtractStaticMethods<Manifest> &
       CreateFromRowStatic<Manifest>;

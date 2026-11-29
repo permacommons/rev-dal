@@ -14,6 +14,7 @@ import type {
   ModelInstance,
   PersistedModelData,
   ProjectedQuery,
+  RelationOrderOptions,
   RevisionFieldMap,
   RevisionPerDocumentOptions,
   RowLockOptions,
@@ -679,7 +680,7 @@ class QueryBuilder<
     const persisted = getPersistedRelationField(this._getRelatedModel(relation, join), field);
     if (!persisted) return undefined;
 
-    const joined = this._addSimpleJoin(relation, Object.keys(this._simpleJoins ?? {}).length);
+    const joined = this._addSimpleJoin(relation);
     return columnReference(persisted.column, 'configured-identifier', joined!.reference);
   }
 
@@ -730,7 +731,12 @@ class QueryBuilder<
     return parts.length === root.length && parts.every((part, index) => part === root[index]);
   }
 
-  orderByRelation(relationName: string, field: string, direction: SortDirection = 'ASC') {
+  orderByRelation(
+    relationName: string,
+    field: string,
+    direction: SortDirection = 'ASC',
+    { source }: RelationOrderOptions = {}
+  ) {
     const normalizedDirection = normalizeSortDirection(direction);
     const joinInfo = this._getJoinInfo(relationName);
     if (!joinInfo) {
@@ -738,13 +744,27 @@ class QueryBuilder<
       return this;
     }
 
-    const related = this._relatedOrderColumn(relationName, field, joinInfo);
-    if (related) {
-      this._orderBy.push(`${related} ${normalizedDirection}`);
-      return this;
+    if (source !== undefined && source !== 'target' && source !== 'junction') {
+      throw new TypeError("Relation ordering source must be 'target' or 'junction'.");
+    }
+    if (source === 'junction' && !joinInfo.joinTable) {
+      throw new TypeError(`Relation '${relationName}' has no junction table.`);
     }
 
-    // Keep ordering by junction columns and unmodeled columns available.
+    const useJunction = source === 'junction' || (source === undefined && joinInfo.joinTable);
+    if (!useJunction) {
+      const related = this._relatedOrderColumn(relationName, field, joinInfo);
+      if (related) {
+        this._orderBy.push(`${related} ${normalizedDirection}`);
+        return this;
+      }
+      if (source === 'target') {
+        throw new TypeError(
+          `Target ordering requires a persisted field on a to-one relation; received '${relationName}.${field}'.`
+        );
+      }
+    }
+
     const joined = this._addSimpleJoin(relationName);
     const targetTable = joined?.junctionReference ?? joined?.reference;
     if (!targetTable) {
@@ -823,8 +843,8 @@ class QueryBuilder<
     return processJoin(this, relationName, relationSpec);
   }
 
-  _addSimpleJoin(relationName: string, aliasIndex?: number) {
-    return addSimpleJoin(this, relationName, aliasIndex);
+  _addSimpleJoin(relationName: string) {
+    return addSimpleJoin(this, relationName);
   }
 
   _inlineJoinConflict(joinInfo: RelationJoinInfo): string | null {

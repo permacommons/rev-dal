@@ -27,6 +27,7 @@ import type {
   ModelConstructor,
   ModelInstance,
   NumericKeys,
+  RelationOrderOptions,
   RevisionDataRecord,
   RevisionPerDocumentOptions,
   RowLockOptions,
@@ -313,8 +314,13 @@ class FilterWhereBuilder<
    * @param field Column on the related table (camelCase)
    * @param direction Sort direction
    */
-  orderByRelation(relation: TRelations, field: string, direction: 'ASC' | 'DESC' = 'ASC'): this {
-    (this._builder as QueryBuilder).orderByRelation(relation as string, field, direction);
+  orderByRelation(
+    relation: TRelations,
+    field: string,
+    direction: 'ASC' | 'DESC' = 'ASC',
+    options?: RelationOrderOptions
+  ): this {
+    this._builder.orderByRelation(relation, field, direction, options);
     return this;
   }
 

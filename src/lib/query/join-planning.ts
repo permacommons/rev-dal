@@ -195,8 +195,7 @@ export function addSimpleJoin(
     | '_inlineJoinConflict'
     | '_addInlineJoin'
   >,
-  relationName: string,
-  aliasIndex?: number
+  relationName: string
 ) {
   if (Object.hasOwn(builder._simpleJoins ?? {}, relationName)) {
     return builder._joinedTargets?.[relationName]; // Already joined (e.g. by whereRelated)
@@ -209,7 +208,7 @@ export function addSimpleJoin(
   }
 
   const conflict = builder._inlineJoinConflict(joinInfo);
-  if (conflict && aliasIndex === undefined) {
+  if (conflict && joinInfo.cardinality !== 'one') {
     throw new Error(
       `Cannot join relation '${relationName}' inline: ${conflict}. ` +
         'Load it with getJoin() instead, which falls back to a separate query.'
@@ -218,7 +217,9 @@ export function addSimpleJoin(
 
   const target = builder._addInlineJoin(
     joinInfo,
-    conflict && aliasIndex !== undefined ? { name: relationName, index: aliasIndex } : undefined
+    conflict
+      ? { name: relationName, index: Object.keys(builder._simpleJoins ?? {}).length }
+      : undefined
   );
   (builder._joinedTargets ??= Object.create(null))[relationName] = target;
 

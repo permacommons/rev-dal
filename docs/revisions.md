@@ -15,6 +15,9 @@ schema and call `setRevisionSummaryEnabled(true)` at bootstrap.
 
 Use `revisionPerDocument()` on a revisioned model to pick the earliest
 matching revision of each document. Pass `order: 'last'` for the latest.
+TypeScript rejects this call for manifests with `hasRevisions: false`.
+Models whose revision configuration is determined at runtime are checked
+when the method is called.
 The query includes current, archived, and deleted revisions. Additional
 predicates, including `revisionData()`, filter the candidates before selection.
 Results are ordered by document ID. Revision date determines the winner, with

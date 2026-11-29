@@ -65,7 +65,7 @@ export function projectRelations(
   const requested = Object.entries(relations).flatMap(([name, selection]) =>
     selection === undefined ? [] : [{ name, selection, join: snapshot._getJoinInfo(name) }]
   );
-  const readers = requested.map(({ name, selection, join }, index) => {
+  const readers = requested.map(({ name, selection, join }) => {
     if (rootFields.includes(name))
       throw new TypeError(`Projection field '${name}' clashes with a relation.`);
     if (!join || join.cardinality !== 'one') {
@@ -76,7 +76,7 @@ export function projectRelations(
     if (!selection.fields.length) throw new TypeError(`Select at least one field on '${name}'.`);
     const target = snapshot._getRelatedModel(name, join);
     if (!target) throw new Error(`Related model not found for relation '${name}'.`);
-    const { reference, present } = snapshot._addSimpleJoin(name, index)!;
+    const { reference, present } = snapshot._addSimpleJoin(name)!;
 
     const marker = results.add(`(${present})`);
     const readFields = results.select(selection.fields, field => {
