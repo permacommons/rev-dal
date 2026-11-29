@@ -20,6 +20,9 @@ import type {
   CompositeFeedPage,
   DateKeys,
   DeleteOptions,
+  ExplainFormat,
+  ExplainOptions,
+  ExplainResult,
   FilterWhereJoinSpec,
   FilterWhereLiteral,
   FilterWhereOperators,
@@ -42,6 +45,7 @@ import QueryBuilder, {
   type ModelCorrelationOptions,
   normalizeSortDirection,
 } from './query-builder.js';
+import type { QueryExecutor } from './transaction.js';
 
 /**
  * Shared implementation for the typed {@link ModelConstructor.filterWhere} surface.
@@ -643,10 +647,84 @@ class FilterWhereBuilder<
    * @param execute Runs a terminal method on the copy it receives.
    */
   async toSQL(execute?: (query: this) => unknown): Promise<SqlStatement> {
+    return (await this._captureStatement(execute)).statement;
+  }
+
+  /**
+   * Run `EXPLAIN` on the statement {@link toSQL} would return, on the same
+   * transaction client, and return the plan. With `analyze`, statements that
+   * write or lock rows run inside a savepoint that is rolled back afterwards,
+   * within the query's transaction or a new one.
+   *
+   * @param execute Optional callback selecting the terminal method, as for `toSQL()`.
+   * @param options `analyze` and `format`.
+   */
+  explain<Format extends ExplainFormat = 'text'>(
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
+  explain<Format extends ExplainFormat = 'text'>(
+    execute: (query: this) => unknown,
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
+  explain(
+    executeOrOptions?: ((query: this) => unknown) | ExplainOptions,
+    maybeOptions?: ExplainOptions
+  ): Promise<string | JsonObject[]> {
+    const execute = typeof executeOrOptions === 'function' ? executeOrOptions : undefined;
+    const options =
+      (typeof executeOrOptions === 'function' ? maybeOptions : executeOrOptions) ?? {};
+    return this._call('explain', async () => {
+      const { analyze = false, format = 'text' } = options;
+      if (format !== 'text' && format !== 'json') {
+        throw new TypeError("explain() format must be 'text' or 'json'.");
+      }
+      const { statement, transaction } = await this._captureStatement(execute);
+      const dal = this._builder.dal;
+      const text = `EXPLAIN (${analyze ? 'ANALYZE, ' : ''}FORMAT ${format.toUpperCase()}) ${statement.text}`;
+      const params = [...statement.params];
+      const explainOn = (client: QueryExecutor | null) =>
+        dal.query<{ 'QUERY PLAN': unknown }>(text, params, client);
+
+      // Generated reads start with SELECT; claims, updates and deletes do not.
+      const changesRows =
+        !/^SELECT\b/.test(statement.text) || /\bFOR UPDATE\b/.test(statement.text);
+      let result: Awaited<ReturnType<typeof explainOn>>;
+      if (analyze && changesRows) {
+        const rolledBack = async (client: QueryExecutor) => {
+          await dal.query('SAVEPOINT __rev_dal_explain', [], client);
+          try {
+            return await explainOn(client);
+          } finally {
+            await dal.query('ROLLBACK TO SAVEPOINT __rev_dal_explain', [], client);
+            await dal.query('RELEASE SAVEPOINT __rev_dal_explain', [], client);
+          }
+        };
+        if (transaction) {
+          result = await rolledBack(transaction);
+        } else if (typeof dal.transaction === 'function') {
+          result = await dal.transaction(rolledBack);
+        } else {
+          throw new TypeError(
+            'explain({ analyze: true }) of this statement requires a transaction.'
+          );
+        }
+      } else {
+        result = await explainOn(transaction);
+      }
+
+      const plans = result.rows.map(row => row['QUERY PLAN']);
+      return format === 'json' ? (plans[0] as JsonObject[]) : plans.map(String).join('\n');
+    });
+  }
+
+  private async _captureStatement(
+    execute?: (query: this) => unknown
+  ): Promise<{ statement: SqlStatement; transaction: QueryExecutor | null }> {
     const fork = this._fork();
     const capture: StatementCapture = {};
     fork._builder._capture = capture;
-    return collectStatement(capture, () => (execute ? execute(fork) : fork.run()));
+    const statement = await collectStatement(capture, () => (execute ? execute(fork) : fork.run()));
+    return { statement, transaction: capture.transaction ?? null };
   }
 
   /**

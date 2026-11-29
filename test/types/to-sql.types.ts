@@ -1,6 +1,6 @@
 import { referenceModel } from '../../src/lib/model-handle.js';
 import type { ModelManifest } from '../../src/lib/model-manifest.js';
-import type { SqlStatement } from '../../src/lib/model-types.js';
+import type { JsonObject, SqlStatement } from '../../src/lib/model-types.js';
 import types from '../../src/lib/type.js';
 import type { Equal, Expect } from './type-helpers.js';
 
@@ -35,3 +35,12 @@ declare const statement: SqlStatement;
 statement.text = 'SELECT 1';
 // @ts-expect-error The returned parameters are read-only
 statement.params.push(1);
+
+const textPlan = Job.filterWhere({}).explain();
+type _textPlan = Expect<Equal<Awaited<typeof textPlan>, string>>;
+const jsonPlan = Job.filterWhere({}).explain({ format: 'json', analyze: true });
+type _jsonPlan = Expect<Equal<Awaited<typeof jsonPlan>, JsonObject[]>>;
+const countPlan = Job.filterWhere({}).explain(query => query.count(), { format: 'json' });
+type _countPlan = Expect<Equal<Awaited<typeof countPlan>, JsonObject[]>>;
+// @ts-expect-error Only text and JSON plans are supported
+Job.filterWhere({}).explain({ format: 'yaml' });

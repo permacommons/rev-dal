@@ -13,7 +13,7 @@ Every manifest-based model ships a typed query entry point:
   - Automatic revision guards (`_old_rev_of IS NULL`, `_rev_deleted = false`) with opt-outs (`includeDeleted()`, `includeStale()`).
   - Revision history helpers: `getAllRevisions(documentId)` returns all revisions (current + archived), `getRevisionByRevId(revId, documentId)` finds a specific revision.
   - Fluent chaining (`and`, `or`, `revisionData`, `orderBy`, `orderByRelation`, `limit`, `offset`, `getJoin`, `whereRelated`, `whereIn`, `chronologicalFeed`, `delete`, `count`, `average`, `groupBy`, `aggregateGrouped`).
-  - [`toSQL()`](#inspecting-generated-sql) returns the statement a query would send, without sending it.
+  - [`toSQL()`](#inspecting-generated-sql) returns the statement a query would send, without sending it, and `explain()` returns its plan.
   - Promise-like behaviour so `await Model.filterWhere({ ... })` works without `.run()`.
   - Input safety: `limit`/`offset` accept only non-negative integers and sort directions only `ASC`/`DESC` (case-insensitive); anything else throws a `TypeError`. An empty `whereIn(field, [])` or `ops.containsAny([])` matches no rows rather than dropping the filter.
 
@@ -387,6 +387,30 @@ with `limit: 0`, makes `toSQL()` throw.
 
 `params` holds the actual bound values. Treat it like the data it contains
 before logging it.
+
+`explain()` runs PostgreSQL's `EXPLAIN` on the statement `toSQL()` would
+return and returns the plan, so you can check index use without copying SQL
+out. It takes the same optional callback, followed by options:
+
+```ts
+const plan = await query.explain();                                  // text plan
+const [json] = await query.explain({ format: 'json' });              // PostgreSQL's JSON plan
+await query.explain(q => q.count(), { analyze: true });              // executes the count
+await Job.filterWhere({ status: 'pending' }).orderBy('availableAt').limit(10)
+  .explain(q => q.update({ status: 'claimed' }), { analyze: true }); // rolled back
+```
+
+The plan runs on the query's transaction client, if it has one, and is
+returned rather than logged. Like `toSQL()`, it covers the root statement
+only, not batch relation loads.
+
+`analyze: true` executes the statement to report actual times and row counts.
+For filtered updates, counters, deletes, claims, and locking reads, rev-dal
+runs the statement inside a savepoint and rolls back to it afterwards: within
+the query's transaction when it has one, otherwise within a new transaction.
+Rolling back undoes the rows written and releases the locks taken, but not
+effects outside the transaction, such as sequence values the statement
+consumed. Analyzing a read executes it normally.
 
 ## Batch Loading Relations
 

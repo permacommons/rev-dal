@@ -1,6 +1,7 @@
 import { cloneRowValue } from '../clone.js';
 import { DALError } from '../errors.js';
 import type { SqlStatement } from '../model-types.js';
+import type { QueryExecutor } from '../transaction.js';
 
 /**
  * Records the first statement a builder would send while `toSQL()` runs a
@@ -9,6 +10,8 @@ import type { SqlStatement } from '../model-types.js';
  */
 export interface StatementCapture {
   statement?: SqlStatement;
+  /** Transaction client the statement would have been sent on. */
+  transaction?: QueryExecutor | null;
 }
 
 /**
@@ -33,9 +36,13 @@ export class CapturedStatement extends DALError {
 export function captureStatement(
   capture: StatementCapture,
   text: string,
-  params: unknown[] | undefined
+  params: unknown[] | undefined,
+  transaction: QueryExecutor | null | undefined
 ): never {
-  capture.statement ??= Object.freeze({ text, params: cloneRowValue(params ?? []) });
+  if (!capture.statement) {
+    capture.statement = Object.freeze({ text, params: cloneRowValue(params ?? []) });
+    capture.transaction = transaction ?? null;
+  }
   throw new CapturedStatement(capture.statement);
 }
 

@@ -363,6 +363,23 @@ export interface SqlStatement {
   readonly params: readonly unknown[];
 }
 
+export type ExplainFormat = 'text' | 'json';
+
+export interface ExplainOptions<Format extends ExplainFormat = ExplainFormat> {
+  /**
+   * Run the statement and report actual times and row counts. Statements that
+   * write or lock rows are rolled back to a savepoint afterwards.
+   */
+  analyze?: boolean;
+  /** `text` (default) returns the plan as a string; `json` as PostgreSQL's JSON plan. */
+  format?: Format;
+}
+
+/** A plan from `explain()`: a string for `text`, PostgreSQL's JSON plan array for `json`. */
+export type ExplainResult<Format extends ExplainFormat> = Format extends 'json'
+  ? JsonObject[]
+  : string;
+
 export interface ProjectedQuery<Row> extends PromiseLike<Readonly<Row>[]> {
   run(): Promise<Readonly<Row>[]>;
   first(): Promise<Readonly<Row> | null>;
@@ -884,6 +901,17 @@ export interface FilterWhereQueryBuilder<
    * the one `run()` would send.
    */
   toSQL(execute?: (query: this) => unknown): Promise<SqlStatement>;
+  /**
+   * Run `EXPLAIN` on the statement `toSQL()` would return and return the plan.
+   * The callback, if given, selects the terminal method as for `toSQL()`.
+   */
+  explain<Format extends ExplainFormat = 'text'>(
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
+  explain<Format extends ExplainFormat = 'text'>(
+    execute: (query: this) => unknown,
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
   withTransaction(transaction: PoolClient): this;
   forUpdate(options?: RowLockOptions): this;
   count(): Promise<number>;

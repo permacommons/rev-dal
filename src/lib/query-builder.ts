@@ -905,7 +905,7 @@ class QueryBuilder<
     params: unknown[] | undefined,
     transaction: QueryExecutor | null | undefined
   ) {
-    if (this._capture) captureStatement(this._capture, sql, params);
+    if (this._capture) captureStatement(this._capture, sql, params, transaction);
     return this.dal.query<TRow>(sql, params, transaction);
   }
 

@@ -349,3 +349,82 @@ test('toSQL() needs no database connection', async () => {
     .toSQL(q => q.chronologicalFeed({ cursorField: 'createdAt', tieBreaker: 'id', limit: 2 }));
   assert.match(statement.text, /ts_posts/);
 });
+
+test('explain() returns the plan of the statement toSQL() describes', async () => {
+  const plan = await Posts().filterWhere({ authorId }).orderBy('createdAt').explain();
+  assert.equal(typeof plan, 'string');
+  assert.match(plan, /ts_posts/);
+
+  const [json] = await Posts().filterWhere({ authorId }).explain({ format: 'json' });
+  assert.ok(json && typeof json === 'object' && 'Plan' in json);
+
+  const counted = await Posts()
+    .filterWhere({})
+    .explain(query => query.count());
+  assert.match(counted, /Aggregate/);
+
+  const analyzed = await Posts().filterWhere({}).explain({ analyze: true });
+  assert.match(analyzed, /actual time/);
+
+  await assert.rejects(
+    Posts()
+      .filterWhere({})
+      .explain({ format: 'yaml' as 'json' }),
+    /format must be 'text' or 'json'/
+  );
+});
+
+const jobStatuses = async () =>
+  (await dal.query<{ status: string }>(`SELECT status FROM ${schemaName}.ts_jobs ORDER BY id`)).rows
+    .map(row => row.status)
+    .join(',');
+
+test('explain({ analyze: true }) rolls back writes and locks', async () => {
+  const before = await jobStatuses();
+  const plan = await Jobs()
+    .filterWhere({ status: 'pending' })
+    .explain(query => query.update({ status: 'analyzed' }), { analyze: true });
+  assert.match(plan, /actual time/);
+  assert.equal(await jobStatuses(), before, 'an analyzed update is rolled back');
+
+  await Jobs()
+    .filterWhere({ status: 'pending' })
+    .orderBy('availableAt')
+    .limit(1)
+    .explain(query => query.update({ status: 'analyzed' }), { analyze: true });
+  assert.equal(await jobStatuses(), before, 'an analyzed claim is rolled back');
+
+  await dal.transaction(async client => {
+    const pending = () => Jobs().filterWhere({ status: 'pending' }).withTransaction(client).count();
+    await dal.query(`UPDATE ${schemaName}.ts_jobs SET attempts = attempts + 1`, [], client);
+    const pendingBefore = await pending();
+    assert.ok(pendingBefore > 0);
+
+    await Jobs()
+      .filterWhere({ status: 'pending' })
+      .explain(query => query.delete({ transaction: client }), { analyze: true });
+    assert.equal(
+      await pending(),
+      pendingBefore,
+      'an analyzed delete is rolled back to its savepoint'
+    );
+
+    await Jobs()
+      .filterWhere({ status: 'pending' })
+      .withTransaction(client)
+      .forUpdate()
+      .explain({ analyze: true });
+
+    const { rows } = await dal.query<{ count: string }>(
+      `SELECT COUNT(*) AS count FROM ${schemaName}.ts_jobs WHERE attempts = 0`,
+      [],
+      client
+    );
+    assert.equal(
+      Number(rows[0].count),
+      0,
+      "the caller's earlier changes survive in its transaction"
+    );
+    await dal.query(`UPDATE ${schemaName}.ts_jobs SET attempts = 0`, [], client);
+  });
+});
