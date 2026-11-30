@@ -16,6 +16,7 @@ import type { PostgresConfig } from './postgres-config.js';
 import { queryCallPrefix } from './query/call-context.js';
 import revision from './revision.js';
 import { debug } from './runtime.js';
+import { createSqlTag, type SqlTag } from './sql-template.js';
 import types from './type.js';
 
 type PoolLike = Pool | PoolClient;
@@ -66,6 +67,13 @@ class DataAccessLayer implements DataAccessLayerContract {
   mlString = mlString;
   revision = revision;
   types = types;
+
+  /**
+   * Tagged template for queries outside the query builder, with values bound
+   * as parameters and model-derived table and column names. See
+   * "When to use SQL" in docs/queries.md.
+   */
+  readonly sql: SqlTag = createSqlTag(this as unknown as Parameters<typeof createSqlTag>[0]);
 
   constructor(config: Partial<PostgresConfig> & JsonObject = {}) {
     const defaultConfig: PoolConfig = {

@@ -529,8 +529,10 @@ across processes. Labels cover the `filterWhere()` terminal methods (`run()`,
 awaiting the query, `first()`, `count()`, `average()`, `aggregateGrouped()`,
 `increment()`, `decrement()`, `update()`, `delete()`, `deleteById()`,
 `chronologicalFeed()`, `sample()`) and projections from `select()` and
-`selectRelated()`. Statements run through `dal.query()` directly, or sent
-directly by model methods such as `get()` and `save()`, are not labeled.
+`selectRelated()`, and [`dal.sql`](queries.md#when-to-use-sql) queries, labeled
+`sql` or `sql.<name>` with `label(name)`. Statements run through `dal.query()`
+directly, or sent directly by model methods such as `get()` and `save()`, are
+not labeled.
 Revision helpers that query through `filterWhere()` carry the label of the
 builder method they use, such as `pages.first`.
 

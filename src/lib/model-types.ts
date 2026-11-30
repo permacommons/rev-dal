@@ -2,6 +2,7 @@ import type { Pool, PoolClient, QueryResult } from 'pg';
 import type { ModelSchemaField } from './model.js';
 import type { InferConstructor, ModelManifest } from './model-manifest.js';
 import type { JoinApplyBuilder, JoinOptions, ModelCorrelationOptions } from './query-builder.js';
+import type { SqlTag } from './sql-template.js';
 
 export type JsonValue = unknown;
 
@@ -1273,5 +1274,7 @@ export interface DataAccessLayer {
   getRegisteredModels(): Map<string, ModelConstructor>;
   getModelRegistry?(): unknown;
   transaction?<T>(callback: (client: PoolClient) => Promise<T>): Promise<T>;
+  /** Tagged template for queries outside the query builder (see `SqlTag`). */
+  readonly sql?: SqlTag;
   pool?: Pool | null;
 }

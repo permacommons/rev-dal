@@ -855,18 +855,51 @@ requested, types its results from the manifest, and rejects combinations it
 cannot run correctly. Write queries with the builder whenever it can express
 them.
 
-Use `dal.query(text, params)` for queries that combine tables in ways the
-builder does not model:
+Write queries that combine tables in ways the builder does not model with
+`dal.sql`:
 
 - `UNION`s across models
 - `LATERAL` joins and scalar subqueries over several tables
 - recursive CTEs
+- expressions that need a value chosen at query time
 - one-off reports and maintenance statements
 
-`dal.query()` runs the statement as written, on the same connection pool and
-transaction clients as builder queries, and logs it on the same debug
-channels, without a call label (see [Debug Logger](models.md#debug-logger)). It applies none of the
-builder's guarantees, so the query must handle them itself:
+`dal.sql` is a tagged template. Every interpolated value is bound as a `$n`
+parameter, so values never become SQL text. Table and column names come from
+models through `dal.sql.table(model, alias)`, which takes a handle, manifest,
+constructor or table name:
+
+```typescript
+const t = dal.sql.table(ForumThread, 't');
+const c = dal.sql.table(ForumComment, 'c');
+const rows = await dal.sql<{ id: string; comments: number }>`
+  SELECT ${t.col('id')} AS id, COUNT(${c.col('id')})::int AS comments
+  FROM ${t} LEFT JOIN ${c} ON ${c.col('threadId')} = ${t.col('id')} AND ${c.current()}
+  WHERE ${t.current()} AND ${t.col('category')} = ${category}
+  GROUP BY 1
+  ORDER BY ${t.col('title')} = ${preferredTitle} DESC, 2 DESC`;
+```
+
+- `${t}` renders the model's table (with any schema namespace) and its alias.
+- `t.col(field)` renders a persisted or [expression field](#expression-fields)
+  qualified with the alias; in TypeScript, `field` is checked against the
+  model. Naming a sensitive field selects it, so name only what the query
+  needs.
+- `t.current()` renders the revision guard for current, non-deleted rows of a
+  revisioned model. rev-dal adds no guards on its own here.
+- `t.columns()` renders the model's non-sensitive persisted columns, so rows
+  can be passed to `Model.createFromRow()` to get instances.
+- The row type argument is an assertion, not a check.
+
+A `dal.sql` query is sent when awaited or when `run()` or `first()` is called.
+`toSQL()` returns its statement, `withTransaction(client)` runs it on a
+transaction client, and `label(name)` labels its log lines `[sql.name #id]`
+(default `sql`) on the same [debug channels](models.md#debug-logger) as
+builder queries.
+
+`dal.query(text, params)` remains available and runs a statement exactly as
+written, without a call label. Unlike `dal.sql`, it leaves names, value
+binding and revision guards entirely to the caller:
 
 - **Revision guards.** Add `_old_rev_of IS NULL AND _rev_deleted = false` for
   each revisioned table whose current rows you want.
