@@ -1,4 +1,5 @@
 import { ValidationError } from './errors.js';
+import { type ExpressionBuilder, ExpressionType } from './expression.js';
 
 export type ValidatorFunction<TValue> = (value: TValue) => boolean | void;
 
@@ -517,6 +518,12 @@ const types = {
   object: (options?: Record<string, unknown>) => new ObjectType(options),
   virtual: <TValue = unknown>(options?: Record<string, unknown>) =>
     new VirtualType<TValue>(options),
+  /**
+   * Declare an expression field for a manifest's `expressions` section: SQL
+   * evaluated by PostgreSQL, built from `sql` text and `col()` references.
+   * The type argument is the value the expression produces.
+   */
+  expression: <TValue>(build: ExpressionBuilder) => new ExpressionType<TValue>(build),
 
   // Compatibility alias for unconstrained fields.
   any: (options?: Record<string, unknown>) => new Type<unknown>(options),

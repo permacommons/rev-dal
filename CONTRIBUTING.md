@@ -79,10 +79,13 @@ method or option, check that all of these hold:
 
 1. **At least two independent call sites need it**, across consuming
    applications or within one. A single query belongs in SQL.
-2. **It preserves or adds a guarantee**: revision guards, sensitive-field
+2. **It cannot be expressed as an
+   [expression field](docs/queries.md#expression-fields).** An expression
+   with a name in the manifest is preferred over a new method.
+3. **It preserves or adds a guarantee**: revision guards, sensitive-field
    handling, typed results, or rejection of misuse. A feature that only gives
    a SQL construct a method name does not qualify.
-3. **It composes with existing builder state**, or rejects incompatible
+4. **It composes with existing builder state**, or rejects incompatible
    combinations at runtime and, where practical, in the types.
 
 Issues requesting a query feature are labeled `query-builder` and should name

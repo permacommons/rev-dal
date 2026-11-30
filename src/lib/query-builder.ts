@@ -1,4 +1,5 @@
 import { convertPostgreSQLError } from './errors.js';
+import { type CompiledExpression, ExpressionReference } from './expression.js';
 import type Model from './model.js';
 import type { ModelRuntime } from './model.js';
 import type {
@@ -60,6 +61,7 @@ import {
   getJoinInfo,
   getPersistedRelationField,
   getRelatedModel,
+  getRelationExpressionField,
   getTableName,
   inlineJoinConflict,
   processJoin,
@@ -466,6 +468,49 @@ class QueryBuilder<
     return this._persistedField(field, operation).column;
   }
 
+  /** The expression field of this model with the given name, if declared. */
+  _expressionField(field: unknown): CompiledExpression | undefined {
+    if (typeof field !== 'string') return undefined;
+    return (
+      this.modelClass as { getExpressionField?: (name: string) => CompiledExpression | undefined }
+    ).getExpressionField?.(field);
+  }
+
+  /**
+   * Resolve a field named in a predicate: a persisted field's column, or a
+   * reference to an expression field rendered against the root table.
+   */
+  _filterOperand(field: unknown, operation: string): string | ExpressionReference {
+    const expression = this._expressionField(field);
+    return expression ? new ExpressionReference(expression) : this._fieldColumn(field, operation);
+  }
+
+  /**
+   * Resolve a field to SQL qualified with the root table name: a persisted
+   * column or an expression field. Used for grouping and aggregates.
+   */
+  _rootFieldSql(field: unknown, operation: string): string {
+    const expression = this._expressionField(field);
+    return expression
+      ? expression.render(this.tableName)
+      : `${this.tableName}.${this._fieldColumn(field, operation)}`;
+  }
+
+  /**
+   * Resolve a selected field to SQL qualified with the root table name,
+   * requiring `includeSensitive()` for sensitive fields and expressions.
+   */
+  _readableSql(field: string, operation: string): string {
+    const expression = this._expressionField(field);
+    if (!expression) return `${this.tableName}.${this._readableColumn(field, operation)}`;
+    if (expression.isSensitive && !this._includeSensitive.includes(field)) {
+      throw new TypeError(
+        `${operation}('${field}') requires includeSensitive('${field}'), since it reads a sensitive field.`
+      );
+    }
+    return expression.render(this.tableName);
+  }
+
   /**
    * Resolve a root field or a `relation.field` path on a declared to-one
    * relation to a qualified column, for ordering and DISTINCT ON.
@@ -487,6 +532,8 @@ class QueryBuilder<
       }
       return expression;
     }
+    const expression = this._expressionField(field);
+    if (expression) return expression.render(this._rootTableReference().sql);
     return this._rootTableReference().qualify(this._fieldColumn(field, operation));
   }
 
@@ -598,7 +645,11 @@ class QueryBuilder<
    * @param [options.cast] - Optional cast to apply to the parameter (e.g., 'uuid[]')
    * @returns {QueryBuilder} This instance for chaining
    */
-  whereIn(field: string, values: unknown[], { cast }: { cast?: string } = {}): this {
+  whereIn(
+    field: string | ExpressionReference,
+    values: unknown[],
+    { cast }: { cast?: string } = {}
+  ): this {
     if (!Array.isArray(values)) {
       throw new TypeError('QueryBuilder.whereIn requires an array of values.');
     }
@@ -701,11 +752,15 @@ class QueryBuilder<
     join = this._getJoinInfo(relation)
   ): string | undefined {
     if (join?.cardinality !== 'one') return undefined;
-    const persisted = getPersistedRelationField(this._getRelatedModel(relation, join), field);
-    if (!persisted) return undefined;
+    const target = this._getRelatedModel(relation, join);
+    const persisted = getPersistedRelationField(target, field);
+    const expression = persisted ? undefined : getRelationExpressionField(target, field);
+    if (!persisted && !expression) return undefined;
 
     const joined = this._addSimpleJoin(relation);
-    return columnReference(persisted.column, 'configured-identifier', joined!.reference);
+    return expression
+      ? expression.render(joined!.reference)
+      : columnReference(persisted!.column, 'configured-identifier', joined!.reference);
   }
 
   /**
@@ -765,16 +820,23 @@ class QueryBuilder<
         );
       }
     } else {
-      const persisted = getPersistedRelationField(
-        this._getRelatedModel(relationName, joinInfo),
-        field
-      );
-      if (!persisted) {
+      const target = this._getRelatedModel(relationName, joinInfo);
+      const persisted = getPersistedRelationField(target, field);
+      const expression = persisted ? undefined : getRelationExpressionField(target, field);
+      if (!persisted && !expression) {
         throw new TypeError(
           `orderByRelation() requires a persisted field of '${relationName}'; received '${String(field)}'.`
         );
       }
-      column = columnReference(persisted.column, 'configured-identifier');
+      if (expression) {
+        const joined = this._addSimpleJoin(relationName);
+        if (!joined?.reference) {
+          throw new TypeError(`Relation '${relationName}' is missing table metadata for ordering.`);
+        }
+        this._orderBy.push(`${expression.render(joined.reference)} ${normalizedDirection}`);
+        return this;
+      }
+      column = columnReference(persisted!.column, 'configured-identifier');
     }
 
     const joined = this._addSimpleJoin(relationName);
@@ -814,7 +876,7 @@ class QueryBuilder<
   groupBy(fields: string | readonly string[]): this {
     const fieldArray: readonly string[] = typeof fields === 'string' ? [fields] : fields;
     for (const field of fieldArray) {
-      this._groupBy.push(`${this.tableName}.${this._fieldColumn(field, 'groupBy')}`);
+      this._groupBy.push(this._rootFieldSql(field, 'groupBy'));
     }
     return this;
   }
@@ -1230,26 +1292,25 @@ class QueryBuilder<
   /**
    * Calculate the average for a column.
    *
-   * @param field - Column to aggregate.
+   * @param field - Model field or expression field to aggregate.
    * @returns Numeric average or `null` when no rows satisfy the predicates.
    */
   async average(field: string): Promise<number | null> {
-    return this._aggregateFunction('AVG', field);
+    return this._aggregateFunction('AVG', this._rootFieldSql(field, 'average'));
   }
 
   /**
    * Compute an aggregate for the active query.
    *
    * @param func - SQL aggregate function identifier (e.g., `AVG`).
-   * @param field - Resolved field/column name to aggregate.
+   * @param field - Qualified SQL of the field to aggregate, from `_rootFieldSql()`.
    * @returns Numeric aggregate result or `null` when no rows match.
    */
   async _aggregateFunction(func: 'AVG' | 'SUM' | 'MIN' | 'MAX', field: string) {
     this._assertNoDistinctOn('average');
     if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {
-      const column = `${this.tableName}.${field}`;
-      const { sql, params } = this._buildAggregateQuery(func, column);
+      const { sql, params } = this._buildAggregateQuery(func, field);
       const result = await this._query(sql, params);
       const value = result.rows[0]?.value;
       if (value === null || value === undefined) {
@@ -1295,7 +1356,7 @@ class QueryBuilder<
 
       let aggregateColumn = '*';
       if (options.aggregateField !== undefined) {
-        aggregateColumn = `${this.tableName}.${this._fieldColumn(options.aggregateField, 'aggregateGrouped')}`;
+        aggregateColumn = this._rootFieldSql(options.aggregateField, 'aggregateGrouped');
       }
 
       const aggregateExpr =
@@ -1415,7 +1476,7 @@ class QueryBuilder<
    * @private
    */
   _addWhereCondition(
-    field: string | number | symbol,
+    field: string | number | symbol | ExpressionReference,
     operator: string,
     value: unknown,
     options: PredicateOptions = {}
@@ -1449,24 +1510,31 @@ class QueryBuilder<
         `whereRelated() does not support the operator '${String(operator)}'. Use one of: ${[...RELATED_COMPARISONS].join(', ')}.`
       );
     }
-    const persisted = getPersistedRelationField(
-      this._getRelatedModel(relationName, joinInfo),
-      field
-    );
-    if (!persisted) {
+    const target = this._getRelatedModel(relationName, joinInfo);
+    const persisted = getPersistedRelationField(target, field);
+    const expression = persisted ? undefined : getRelationExpressionField(target, field);
+    if (!persisted && !expression) {
       throw new TypeError(
         `whereRelated() requires a persisted field of '${relationName}'; received '${String(field)}'.`
       );
     }
 
     const joined = this._addSimpleJoin(relationName);
-    const column = columnReference(persisted.column, 'configured-identifier');
+    if (expression) {
+      this._addWhereCondition(
+        new ExpressionReference(expression, joined!.reference),
+        comparison,
+        value
+      );
+      return this;
+    }
+    const column = columnReference(persisted!.column, 'configured-identifier');
     this._addWhereCondition(column, comparison, value, { table: joined!.reference });
     return this;
   }
 
   _createPredicate(
-    field: string | number | symbol,
+    field: string | number | symbol | ExpressionReference,
     operator: string,
     value: unknown,
     options: PredicateOptions = {}

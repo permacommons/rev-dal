@@ -180,7 +180,10 @@ test('invalid fields are rejected when getJoin() is called', () => {
   const query = () => Notices().filterWhere({ id: 'none' }) as any;
   const before = statements.length;
   assert.throws(() => query().getJoin({ actor: { fields: [] } }), /at least one field/);
-  assert.throws(() => query().getJoin({ actor: { fields: ['display_name'] } }), /persisted fields/);
+  assert.throws(
+    () => query().getJoin({ actor: { fields: ['display_name'] } }),
+    /persisted or expression fields/
+  );
   assert.throws(() => query().getJoin({ actor: { fields: ['email'] } }), /sensitive fields/);
   assert.equal(statements.length, before);
 });

@@ -386,6 +386,12 @@ schema: {
 Without `as const`, or with a single value (`enum('value')`), the field stays
 typed as `string`.
 
+Fields in a manifest's `expressions` section are SQL expressions evaluated by
+PostgreSQL, typed by their declaration and present only in query results that
+name them; see [Expression fields](queries.md#expression-fields). Virtual
+fields, declared with `types.virtual()`, are computed in JavaScript when an
+instance is created or saved and cannot be used in queries.
+
 The following helpers derive model types from manifests:
 
 - **Low-level helpers** (internal):

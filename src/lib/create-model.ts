@@ -140,7 +140,15 @@ function initializeFromManifest<Manifest extends ModelManifest>(
     options.instanceMethods = manifest.instanceMethods as Record<string, InstanceMethod<Instance>>;
   }
 
-  const { model } = initializeModel<Data, Virtual, Instance>(options);
+  const { model, isNew } = initializeModel<Data, Virtual, Instance>(options);
+  if (isNew && manifest.expressions) {
+    const runtime = model as unknown as {
+      defineExpression(name: string, declaration: unknown): void;
+    };
+    for (const [name, declaration] of Object.entries(manifest.expressions)) {
+      runtime.defineExpression(name, declaration);
+    }
+  }
 
   const filterStatics = filterWhereStaticsByTable.get(manifest.tableName);
   if (filterStatics) {

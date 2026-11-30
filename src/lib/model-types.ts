@@ -350,7 +350,29 @@ export type VersionedModelInstance<
 export type RevisionDataRecord = JsonObject & RevisionFieldMap;
 
 /** Persisted fields available to a projection, including versioned metadata. */
+declare const expressionData: unique symbol;
+
+/**
+ * Carries a model's expression field types on its instance type, without
+ * exposing them as instance properties: expression fields are evaluated only
+ * when a query names them.
+ */
+export interface ExpressionFieldCarrier<TExpressions extends JsonObject> {
+  readonly [expressionData]?: TExpressions;
+}
+
+/** Expression field types of a model instance type. */
+export type ExpressionData<TInstance> = TInstance extends {
+  readonly [expressionData]?: infer TExpressions extends JsonObject;
+}
+  ? TExpressions
+  : Record<never, never>;
+
+/** Fields a query can filter on: persisted fields and expression fields. */
+export type FilterableData<TData, TInstance> = TData & ExpressionData<TInstance>;
+
 export type SelectableData<TData, TInstance> = TData &
+  ExpressionData<TInstance> &
   (TInstance extends { newRevision: unknown } ? RevisionFieldMap : Record<never, never>);
 
 /**
@@ -766,7 +788,10 @@ export interface FilterWhereQueryBuilder<
   THasRevisions extends boolean = boolean,
 > extends PromiseLike<TInstance[]> {
   and(
-    criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    criteria: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -792,7 +817,10 @@ export interface FilterWhereQueryBuilder<
       ProjectedRelations<TRelationData, Relations>
   >;
   or(
-    criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    criteria: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -1008,7 +1036,7 @@ export interface FilterWhereQueryBuilder<
     options: ModelCorrelationOptions<Target, SelectableData<TData, TInstance>>
   ): this;
   whereIn(
-    field: Extract<keyof TData, string>,
+    field: Extract<keyof FilterableData<TData, TInstance>, string>,
     values: unknown[],
     options?: { cast?: string }
   ): FilterWhereQueryBuilder<
@@ -1064,7 +1092,9 @@ export interface FilterWhereQueryBuilder<
   withTransaction(transaction: PoolClient): this;
   forUpdate(options?: RowLockOptions): this;
   count(): Promise<number>;
-  average(field: Extract<keyof TData, string>): Promise<number | null>;
+  average(
+    field: Extract<NumericKeys<FilterableData<TData, TInstance>>, string>
+  ): Promise<number | null>;
   aggregateGrouped<Func extends AggregateFunction>(
     func: Func,
     options?: { aggregateField?: AggregateField<SelectableData<TData, TInstance>, Func> }
@@ -1113,7 +1143,10 @@ export interface ModelConstructor<
   getAll(...ids: string[]): Promise<TInstance[]>;
   getAll(options: ReadOptions, ...ids: string[]): Promise<TInstance[]>;
   filterWhere(
-    criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    criteria: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -1164,7 +1197,7 @@ export interface ModelConstructor<
     definition: ModelViewDefinition<TInstance, TView>
   ): void;
 
-  readonly ops: FilterWhereOperators<TData>;
+  readonly ops: FilterWhereOperators<FilterableData<TData, TInstance>>;
   getView<TView extends JsonObject = JsonObject>(
     name: string
   ): ModelViewDefinition<TInstance, TView> | null;

@@ -71,8 +71,9 @@ where anything else throws a `TypeError` before a statement is built:
 - `filterWhere()`, `and()`, `or()`, `whereIn()`, `orderBy()`, `distinctOn()`,
   `groupBy()`, `average()`, `aggregateGrouped()`'s `aggregateField`, counters,
   and `chronologicalFeed()` accept persisted schema fields, and revision fields
-  such as `_revDate` on revisioned models. `AVG` and `SUM` require a numeric
-  field.
+  such as `_revDate` on revisioned models. All but counters and
+  `chronologicalFeed()` also accept [expression fields](#expression-fields).
+  `AVG` and `SUM` require a numeric field.
 - `orderBy()` and `distinctOn()` also accept `relation.field` paths on declared
   to-one relations. A dotted name always names a relation, even one named after
   the root table. `groupBy()` does not accept paths.
@@ -91,6 +92,66 @@ where anything else throws a `TypeError` before a statement is built:
 Unknown relations throw rather than being ignored. Queries that need a column
 outside the manifest, or an expression, belong in
 [SQL](#when-to-use-sql).
+
+### Expression fields
+
+An expression field is a SQL expression over a model's own columns, declared
+once under a name in the manifest's `expressions` section and used by that
+name in queries:
+
+```ts
+const userManifest = {
+  tableName: 'users',
+  hasRevisions: false,
+  schema: {
+    id: types.string().uuid(4),
+    username: types.string().required(),
+    properties: types.object(),
+  },
+  expressions: {
+    usernameLength: types.expression<number>(({ sql, col }) => sql`length(${col('username')})`),
+    wikidataId: types.expression<string | null>(
+      ({ sql, col }) => sql`${col('properties')}->>'wikidata'`
+    ),
+  },
+} as const satisfies ModelManifest;
+
+await User.filterWhere({ username: User.ops.like(pattern) })
+  .orderBy('usernameLength')
+  .orderBy('username');
+await WikiPage.filterWhere({ wikidataId: null }).select('slug', 'title', 'wikidataId');
+```
+
+PostgreSQL evaluates an expression field wherever a query names it: in
+`filterWhere()` literals and operators, `whereIn()`, `orderBy()`,
+`distinctOn()`, `groupBy()`, `average()` and `aggregateGrouped()`, `select()`
+and `selectRelated()`, `relation.field` paths, `whereRelated()`,
+`orderByRelation()`, and a batch join's `fields`. The type argument of
+`types.expression<T>()` is the field's type in all of them. This is the
+difference from [virtual fields](models.md#type-inference), which JavaScript
+computes after a row is loaded and which queries cannot use.
+
+- **Only when named.** Instances loaded without a projection do not include
+  expression fields; select them with `select()` or `selectRelated()`.
+- **Read-only.** Create and update data, counters and `returning` lists reject
+  expression fields.
+- **Columns through `col()` only.** `col()` names a persisted schema field of
+  the same model and renders its column qualified for wherever the query uses
+  the expression, including joined relations. The `sql` tag accepts only
+  `col()` references as interpolations; write constants in the SQL text. An
+  expression cannot reference another expression field.
+- **No query-time values.** The text cannot contain `$n` placeholders. An
+  expression that needs a value chosen at query time belongs in
+  [SQL](#when-to-use-sql).
+- **Sensitive by inheritance.** An expression referencing a sensitive field
+  requires `includeSensitive()` (or a relation's `includeSensitive`) to be
+  selected, and batch joins do not load it. Filtering and ordering by it are
+  allowed, as for sensitive fields.
+
+Declarations are checked when the model initializes: unknown or virtual
+fields in `col()`, placeholders, other interpolations and names that clash with
+a schema field or relation throw. `toSQL()` shows each expression where it is
+used, wrapped in parentheses.
 
 ### Selecting fields without loading models
 
@@ -789,7 +850,10 @@ builder's guarantees, so the query must handle them itself:
   check. To get model instances from full rows, pass each row to the model's
   `createFromRow()`.
 
-Builder methods do not accept SQL fragments. A query that needs an expression
-the builder cannot express is written entirely in SQL, so that SQL text stays
-in places where it is expected and reviewed. To propose a builder feature
+Builder methods do not accept SQL fragments. An expression with domain
+meaning that several queries need, such as a JSON key or a computed length,
+can be declared once as an [expression field](#expression-fields) and used by
+name. A query that needs any other expression, or a value chosen at query time
+inside one, is written entirely in SQL, so that SQL text stays in places where
+it is expected and reviewed. To propose a builder feature
 instead, see [Proposing query features](../CONTRIBUTING.md#proposing-query-features).

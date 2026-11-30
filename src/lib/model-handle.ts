@@ -174,7 +174,7 @@ export function createModelReference<
 
   // Local helper to avoid repeating the type cast throughout this function
   function _getModel(): ModelConstructor<TRecord, TVirtual, TInstance> {
-    return getRegisteredModel<TRecord, TVirtual>(tableName) as ModelConstructor<
+    return getRegisteredModel<TRecord, TVirtual>(tableName) as unknown as ModelConstructor<
       TRecord,
       TVirtual,
       TInstance

@@ -1,6 +1,7 @@
 import isUUID from 'is-uuid';
 import { cloneRowValue } from './clone.js';
 import { convertPostgreSQLError, DocumentNotFound, RevisionConflictError } from './errors.js';
+import { type CompiledExpression, compileExpression } from './expression.js';
 import type {
   DataAccessLayer,
   DeleteOptions,
@@ -239,6 +240,7 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     string,
     ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, JsonObject>
   > = new Map();
+  protected static _expressions: Map<string, CompiledExpression> = new Map();
 
   protected static get runtime(): ModelRuntime<JsonObject, JsonObject> {
     return this as unknown as ModelRuntime<JsonObject, JsonObject>;
@@ -429,6 +431,33 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
    * @param name - Unique view identifier
    * @param definition - View configuration
    */
+  /**
+   * Declare an expression field: a named SQL expression over this model's
+   * columns, evaluated by PostgreSQL wherever a query names it.
+   * @param name - Field name; must not clash with a schema field or relation
+   * @param declaration - Declaration created by `types.expression()`
+   */
+  static defineExpression(name: string, declaration: unknown): void {
+    const runtime = this.runtime;
+    if (Object.hasOwn(runtime.schema, name) || runtime._relations?.has(name)) {
+      throw new TypeError(
+        `Expression field '${name}' on '${runtime.tableName}' clashes with a field or relation.`
+      );
+    }
+    if (!(runtime._expressions instanceof Map)) runtime._expressions = new Map();
+    runtime._expressions.set(name, compileExpression(name, declaration, runtime));
+  }
+
+  /**
+   * Retrieve a declared expression field by name.
+   * @param name - Expression field name
+   * @returns The compiled expression, or undefined
+   */
+  static getExpressionField(name: string): CompiledExpression | undefined {
+    const expressions = this.runtime._expressions;
+    return expressions instanceof Map ? expressions.get(name) : undefined;
+  }
+
   static defineView<TView extends JsonObject = JsonObject>(
     name: string,
     definition: ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, TView>
@@ -882,6 +911,7 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
         string,
         ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, JsonObject>
       >();
+      static override _expressions = new Map<string, CompiledExpression>();
       static get tableName() {
         return tableName;
       }
@@ -2059,6 +2089,7 @@ type RuntimeModel<
     _fieldMappings: Map<string, string>;
     _relations: Map<string, NormalizedRelationConfig>;
     _views: Map<string, ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, JsonObject>>;
+    _expressions: Map<string, CompiledExpression>;
     _revisionHandlers?: RevisionHandlerMap<TInstance>;
   };
 

@@ -1,3 +1,4 @@
+import type { CompiledExpression } from '../expression.js';
 import type Model from '../model.js';
 import type { JsonObject, ModelConstructor, ModelInstance } from '../model-types.js';
 import type { QueryBuilder } from '../query-builder.js';
@@ -499,12 +500,16 @@ function assertJoinFields(
   for (const field of fields) {
     const persisted =
       typeof field === 'string' ? getPersistedRelationField(target, field) : undefined;
-    if (!persisted) {
+    const expression =
+      !persisted && typeof field === 'string'
+        ? getRelationExpressionField(target, field)
+        : undefined;
+    if (!persisted && !expression) {
       throw new TypeError(
-        `getJoin() fields for '${relationName}' require persisted fields; received '${String(field)}'.`
+        `getJoin() fields for '${relationName}' require persisted or expression fields; received '${String(field)}'.`
       );
     }
-    if (persisted.definition.isSensitive) {
+    if (persisted?.definition.isSensitive || expression?.isSensitive) {
       throw new TypeError(
         `getJoin() does not load sensitive fields; received '${relationName}.${field}'.`
       );
@@ -525,6 +530,16 @@ export function joinTargetKeyField(
       !target.schema[field].isVirtual &&
       effectivePostgresIdentifier(target._getDbFieldName(field)) === column
   );
+}
+
+/** A related model's expression field with the given name, if declared. */
+export function getRelationExpressionField(
+  model: unknown,
+  field: string
+): CompiledExpression | undefined {
+  const lookup = (model as { getExpressionField?: (name: string) => CompiledExpression } | null)
+    ?.getExpressionField;
+  return typeof lookup === 'function' ? lookup.call(model, field) : undefined;
 }
 
 export function getPersistedRelationField(

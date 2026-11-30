@@ -19,7 +19,7 @@ import { SqlResultColumns } from '../sql-results.js';
 import { ArrayType } from '../type.js';
 import { SqlAliases, sqlTableReference } from './aliases.js';
 import type { ComplexJoinSpec, RelationJoinInfo } from './join-planning.js';
-import { joinTargetKeyField } from './join-planning.js';
+import { getRelationExpressionField, joinTargetKeyField } from './join-planning.js';
 import type { SortDirection } from './options.js';
 import { assertRowCount, normalizeSortDirection } from './options.js';
 
@@ -523,9 +523,18 @@ export function buildComplexJoinQuery(
       );
     }
     const key = joinTargetKeyField(relatedModel, joinInfo.targetColumn);
-    readFields = metadata.select([...(key ? [key] : []), ...fields], field =>
-      columnReference(relatedModel._getDbFieldName(field), 'configured-identifier', targetAlias)
-    );
+    readFields = metadata.select([...(key ? [key] : []), ...fields], field => {
+      const expression = Object.hasOwn(relatedModel.schema, field)
+        ? undefined
+        : getRelationExpressionField(relatedModel, field);
+      return expression
+        ? expression.render(targetAlias)
+        : columnReference(
+            relatedModel._getDbFieldName(field),
+            'configured-identifier',
+            targetAlias
+          );
+    });
     selectList = [];
   } else if (safeColumns.length > 0) {
     const omitted = new Set((spec?.without ?? []).map(resolve));

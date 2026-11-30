@@ -1,7 +1,9 @@
+import type { ExpressionType } from './expression.js';
 import type { ModelSchemaField } from './model.js';
 import type { StaticMethod } from './model-initializer.js';
 import type {
   BatchRelation,
+  ExpressionFieldCarrier,
   InstanceMethod,
   JsonObject,
   ModelConstructor,
@@ -65,6 +67,12 @@ export interface ModelManifest<
   schema: Schema;
   camelToSnake?: Record<string, string>;
   relations?: readonly RelationDefinition[];
+  /**
+   * Expression fields: named SQL expressions over this model's columns,
+   * declared with `types.expression<T>()` and evaluated by PostgreSQL when a
+   * query names them. They are read-only and not loaded by default.
+   */
+  expressions?: Record<string, ExpressionType>;
   views?: Record<string, ModelViewDefinition<ModelInstance>>;
   staticMethods?: StaticMethods &
     ThisType<InferConstructor<ModelManifest<Schema, HasRevisions, StaticMethods, InstanceMethods>>>;
@@ -271,9 +279,20 @@ export type ManifestVirtualFields<Manifest extends ModelManifest> = InferVirtual
  */
 export type InferInstance<Manifest extends ModelManifest> = Manifest['hasRevisions'] extends true
   ? VersionedModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
-      ExtractInstanceMethods<Manifest>
+      ExtractInstanceMethods<Manifest> &
+      ExpressionFieldCarrier<InferExpressions<Manifest>>
   : ModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
-      ExtractInstanceMethods<Manifest>;
+      ExtractInstanceMethods<Manifest> &
+      ExpressionFieldCarrier<InferExpressions<Manifest>>;
+
+/** Value types of a manifest's expression fields. */
+export type InferExpressions<Manifest extends ModelManifest> = {
+  -readonly [K in keyof NonNullable<Manifest['expressions']>]: NonNullable<
+    Manifest['expressions']
+  >[K] extends ExpressionType<infer TValue>
+    ? TValue
+    : unknown;
+};
 
 type CreateFromRowStatic<Manifest extends ModelManifest> = {
   createFromRow(row: JsonObject): InferInstance<Manifest>;
@@ -288,7 +307,8 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       InferData<Manifest['schema']>,
       ManifestVirtualFields<Manifest>,
       VersionedModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
-        ExtractInstanceMethods<Manifest>,
+        ExtractInstanceMethods<Manifest> &
+        ExpressionFieldCarrier<InferExpressions<Manifest>>,
       InferRelationNames<Manifest>,
       InferToOneData<Manifest>,
       InferBatchData<Manifest>
@@ -299,7 +319,8 @@ export type InferConstructor<Manifest extends ModelManifest> = Manifest['hasRevi
       InferData<Manifest['schema']>,
       ManifestVirtualFields<Manifest>,
       ModelInstance<InferData<Manifest['schema']>, ManifestVirtualFields<Manifest>> &
-        ExtractInstanceMethods<Manifest>,
+        ExtractInstanceMethods<Manifest> &
+        ExpressionFieldCarrier<InferExpressions<Manifest>>,
       InferRelationNames<Manifest>,
       InferToOneData<Manifest>,
       InferBatchData<Manifest>,

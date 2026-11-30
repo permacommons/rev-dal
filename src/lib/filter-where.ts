@@ -23,6 +23,7 @@ import type {
   ExplainFormat,
   ExplainOptions,
   ExplainResult,
+  FilterableData,
   FilterWhereJoinSpec,
   FilterWhereLiteral,
   FilterWhereOperators,
@@ -117,16 +118,19 @@ class FilterWhereBuilder<
     }
   }
 
-  private _createFieldPredicate<K extends keyof TData>(
+  private _createFieldPredicate<K extends keyof FilterableData<TData, TInstance>>(
     field: K,
-    value: FilterWhereLiteral<TData, FilterWhereOperators<TData>>[K],
+    value: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >[K],
     mutate: boolean
   ): Predicate | null {
     if (value === undefined) {
       return null;
     }
 
-    const dbField = this._builder._fieldColumn(field, 'filterWhere');
+    const dbField = this._builder._filterOperand(field, 'filterWhere');
 
     if (isOperatorToken(value)) {
       return value.build({ builder: this._builder, field: dbField, mutate });
@@ -138,7 +142,12 @@ class FilterWhereBuilder<
   }
 
   private _applyLiteral(
-    literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>> | undefined,
+    literal:
+      | FilterWhereLiteral<
+          FilterableData<TData, TInstance>,
+          FilterWhereOperators<FilterableData<TData, TInstance>>
+        >
+      | undefined,
     mutate: boolean,
     conjunction: 'AND' | 'OR' = 'AND'
   ): this {
@@ -193,11 +202,21 @@ class FilterWhereBuilder<
       : this._builder._createPredicate(dbField, '=', value);
   }
 
-  and(literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>>): this {
+  and(
+    literal: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
+  ): this {
     return this._applyLiteral(literal, true, 'AND');
   }
 
-  or(literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>>): this {
+  or(
+    literal: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
+  ): this {
     return this._applyLiteral(literal, false, 'OR');
   }
 
@@ -453,11 +472,11 @@ class FilterWhereBuilder<
     };
 
   whereIn(
-    field: Extract<keyof TData, string>,
+    field: Extract<keyof FilterableData<TData, TInstance>, string>,
     values: unknown[],
     options: { cast?: string } = {}
   ): this {
-    this._builder.whereIn(this._builder._fieldColumn(field, 'whereIn'), values, options);
+    this._builder.whereIn(this._builder._filterOperand(field, 'whereIn'), values, options);
     return this;
   }
 
@@ -500,10 +519,12 @@ class FilterWhereBuilder<
     });
   }
 
-  average(field: Extract<keyof TData, string>): Promise<number | null> {
+  average(
+    field: Extract<NumericKeys<FilterableData<TData, TInstance>>, string>
+  ): Promise<number | null> {
     return this._call('average', async () => {
       this._ensureRevisionFilters();
-      return this._builder.average(this._builder._fieldColumn(field, 'average'));
+      return this._builder.average(field);
     });
   }
 
@@ -748,7 +769,10 @@ function createFilterWhereMethod<
    */
   function filterWhere(
     this: ModelConstructor<TData, TVirtual, TInstance, TRelations> & ModelRuntime<TData, TVirtual>,
-    literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    literal: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ) {
     const builder = new QueryBuilder<TData, TVirtual, TInstance, TRelations>(this, this.dal);
     return new FilterWhereBuilder<TData, TVirtual, TInstance, TRelations>(

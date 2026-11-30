@@ -1,3 +1,4 @@
+import type { ExpressionReference } from './expression.js';
 import type { FilterWhereOperators, JsonObject } from './model-types.js';
 import type QueryBuilder from './query-builder.js';
 import { renderParameterCast } from './sql-identifiers.js';
@@ -7,7 +8,7 @@ type Predicate = QueryBuilder['_where'][number];
 
 export type OperatorBuilderContext = {
   builder: QueryBuilder;
-  field: string | number | symbol;
+  field: string | number | symbol | ExpressionReference;
   mutate: boolean;
 };
 
@@ -101,7 +102,7 @@ function normalizeNonEmptyArrayValue<T>(value: readonly [T, ...T[]] | [T, ...T[]
 
 function createGroupedPredicate(
   builder: QueryBuilder,
-  field: string | number | symbol,
+  field: string | number | symbol | ExpressionReference,
   mutate: boolean,
   left: { operator: string; value: unknown; options?: Record<string, unknown> },
   right: { operator: string; value: unknown; options?: Record<string, unknown> },
