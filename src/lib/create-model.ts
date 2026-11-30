@@ -1,5 +1,6 @@
 import { createFilterWhereStatics } from './filter-where.js';
 import {
+  getModelHandleColumns,
   getModelHandleHasRevisions,
   getModelHandleTableName,
   getRegisteredModel,
@@ -14,6 +15,7 @@ import type {
   InferInstance,
   ManifestVirtualFields,
   ModelManifest,
+  RelationKeyCheck,
 } from './model-manifest.js';
 import { getAllManifests, getManifest, registerManifest } from './model-registry.js';
 import type { DataAccessLayer, InstanceMethod, JsonObject } from './model-types.js';
@@ -93,9 +95,17 @@ function initializeFromManifest<Manifest extends ModelManifest>(
           );
         }
         const hasRevisions = rest.hasRevisions ?? targetHasRevisions;
+
+        // targetKey names a field of the target; resolve it to its column.
+        const targetColumns =
+          getModelHandleColumns(targetModel) ?? getManifest(targetTable)?.camelToSnake;
+        const targetColumn =
+          rest.targetColumn ??
+          (rest.targetKey !== undefined ? targetColumns?.[rest.targetKey] : undefined);
+        const resolved = targetColumn === undefined ? rest : { ...rest, targetColumn };
         return hasRevisions === undefined
-          ? { ...rest, targetTable }
-          : { ...rest, targetTable, hasRevisions };
+          ? { ...resolved, targetTable }
+          : { ...resolved, targetTable, hasRevisions };
       })
     : null;
 
@@ -252,6 +262,7 @@ export function createModelProxy<Manifest extends ModelManifest>(
 
   registerModelHandle(proxy, manifest.tableName, {
     hasRevisions: Boolean(manifest.hasRevisions),
+    camelToSnake: manifest.camelToSnake ?? {},
   });
   return proxy;
 }
@@ -363,7 +374,7 @@ export function defineInstanceMethods<
  * @returns Typed model constructor
  */
 export function defineModel<Manifest extends ModelManifest>(
-  manifest: Manifest
+  manifest: Manifest & RelationKeyCheck<Manifest>
 ): ModelConstructorWithStatics<Manifest>;
 export function defineModel<
   Manifest extends ModelManifest,
@@ -371,7 +382,7 @@ export function defineModel<
   StaticMethods extends object = EmptyStaticMethods,
   InstanceMethods extends Record<string, InstanceMethod> = EmptyInstanceMethods,
 >(
-  manifest: Manifest,
+  manifest: Manifest & RelationKeyCheck<Manifest>,
   options?: {
     statics?: ExtraStatics;
     staticMethods?: StaticMethods;
@@ -387,7 +398,7 @@ export function defineModel<
   StaticMethods extends object = EmptyStaticMethods,
   InstanceMethods extends Record<string, InstanceMethod> = EmptyInstanceMethods,
 >(
-  manifest: Manifest,
+  manifest: Manifest & RelationKeyCheck<Manifest>,
   options?: {
     statics?: ExtraStatics;
     staticMethods?: StaticMethods;

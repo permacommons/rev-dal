@@ -4,6 +4,7 @@ import type {
   InferInstance,
   ManifestVirtualFields,
   ModelManifest,
+  RelationKeyCheck,
 } from './model-manifest.js';
 import type { JsonObject, ModelConstructor, ModelInstance } from './model-types.js';
 
@@ -19,7 +20,12 @@ type BootstrapResolver = () => BootstrapModule;
 // so what is known about their target (its table name and, for handles created
 // from a manifest, whether it has revisions) is tracked here, keyed by the
 // proxy itself.
-type ModelHandleInfo = { tableName: string; hasRevisions?: boolean };
+type ModelHandleInfo = {
+  tableName: string;
+  hasRevisions?: boolean;
+  camelToSnake?: Readonly<Record<string, string>>;
+};
+type ModelHandleOptions = Omit<ModelHandleInfo, 'tableName'>;
 const handleInfo = new WeakMap<object, ModelHandleInfo>();
 
 /**
@@ -28,15 +34,17 @@ const handleInfo = new WeakMap<object, ModelHandleInfo>();
  * @param handle Proxy returned to callers.
  * @param tableName Manifest table name or registry key.
  * @param options.hasRevisions Whether the target manifest has revisions, when known.
+ * @param options.camelToSnake The target manifest's field-to-column mapping, when known.
  * @internal
  */
 export function registerModelHandle(
   handle: object,
   tableName: string,
-  options: { hasRevisions?: boolean } = {}
+  options: ModelHandleOptions = {}
 ): void {
   const info: ModelHandleInfo = { tableName };
   if (options.hasRevisions !== undefined) info.hasRevisions = options.hasRevisions;
+  if (options.camelToSnake !== undefined) info.camelToSnake = options.camelToSnake;
   handleInfo.set(handle, info);
 }
 
@@ -60,6 +68,19 @@ export function getModelHandleTableName(value: unknown): string | undefined {
  */
 export function getModelHandleHasRevisions(value: unknown): boolean | undefined {
   return getModelHandleInfo(value)?.hasRevisions;
+}
+
+/**
+ * Return the field-to-column mapping of the manifest a handle refers to,
+ * without touching its proxy traps.
+ * @param value Candidate handle.
+ * @returns The manifest's `camelToSnake`, `{}` when it has none, or undefined when unknown.
+ * @internal
+ */
+export function getModelHandleColumns(
+  value: unknown
+): Readonly<Record<string, string>> | undefined {
+  return getModelHandleInfo(value)?.camelToSnake;
 }
 
 function getModelHandleInfo(value: unknown): ModelHandleInfo | undefined {
@@ -256,7 +277,7 @@ export function referenceModel<
   Methods extends StaticMethodsMap = {},
   Properties extends StaticPropertiesMap = {},
 >(
-  manifest: Manifest,
+  manifest: Manifest & RelationKeyCheck<Manifest>,
   staticMethods?: Methods,
   staticProperties?: Properties
 ): InferConstructor<Manifest> & Methods & Properties {
@@ -274,6 +295,7 @@ export function referenceModel<
   );
   registerModelHandle(handle, manifest.tableName, {
     hasRevisions: Boolean(manifest.hasRevisions),
+    camelToSnake: manifest.camelToSnake ?? {},
   });
 
   return handle as InferConstructor<Manifest> & Methods & Properties;

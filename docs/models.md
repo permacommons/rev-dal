@@ -200,8 +200,8 @@ interface RelationDefinition {
   name: string;                     // Field name on the instance
   targetTable?: string;             // Target table name, OR use target()
   target?: () => unknown;           // Lazy model reference (has tableName)
-  sourceKey?: string;               // Column on this model (default: 'id')
-  targetKey?: string;               // Column on target model (default: 'id')
+  sourceKey?: string;               // Field on this model (default: 'id')
+  targetKey?: string;               // Field on the target model (default: 'id')
   cardinality?: 'one' | 'many';     // Affects join strategy when using `true`
   hasRevisions?: boolean;           // Revision guards on the target (default below)
   through?: {                       // For many-to-many via junction table
@@ -215,6 +215,13 @@ interface RelationDefinition {
 A `target()` callback can return a handle from `referenceModel()` or
 `defineModel()`. The source manifest can initialize before the target model is
 registered. When supplied, `targetTable` provides the table name directly.
+
+`sourceKey` names a field of this model, or a key of its `camelToSnake`
+mapping, and resolves to that field's column. With a `target()`, `targetKey`
+names a field of the target model and resolves through the target's mapping;
+`defineModel()` and `referenceModel()` reject unknown keys at compile time.
+Relations given only `targetTable`, or a `through` junction, are not checked,
+and their `targetKey` is the target's column name.
 
 `hasRevisions` controls whether queries through the relation see only current
 target rows: `_old_rev_of IS NULL` and not deleted. It applies to inline joins,

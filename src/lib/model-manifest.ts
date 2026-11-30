@@ -6,6 +6,7 @@ import type {
   ModelConstructor,
   ModelInstance,
   ModelViewDefinition,
+  PersistedModelData,
   SelectableModelData,
   VersionedModelConstructor,
   VersionedModelInstance,
@@ -159,6 +160,53 @@ type InferBatchData<Manifest extends ModelManifest> = {
     ? Name
     : never]: Relation extends { target: () => infer Target } ? SelectableModelData<Target> : never;
 };
+
+/** Names a source key may use: persisted fields and declared column mappings. */
+type SourceKeyName<Manifest extends ModelManifest> = Extract<
+  keyof InferData<Manifest['schema']> | keyof NonNullable<Manifest['camelToSnake']>,
+  string
+>;
+
+/** Field names of a typed relation target, or `string` when they are unknown. */
+type TargetFieldName<Target> = [PersistedModelData<Target>] extends [never]
+  ? string
+  : Extract<keyof PersistedModelData<Target>, string>;
+
+type RelationKeyError<Manifest extends ModelManifest, Relation> = Relation extends {
+  name: infer Name extends string;
+  target: () => infer Target;
+}
+  ? Relation extends { through: object } | { targetTable: string }
+    ? never
+    :
+        | (Relation extends { sourceKey: infer Key extends string }
+            ? Key extends SourceKeyName<Manifest>
+              ? never
+              : `Relation '${Name}': sourceKey '${Key}' is not a field of this model`
+            : never)
+        | (Relation extends { targetKey: infer Key extends string }
+            ? Key extends TargetFieldName<Target>
+              ? never
+              : `Relation '${Name}': targetKey '${Key}' is not a field of its target`
+            : never)
+  : never;
+
+/**
+ * Checks that relations with a typed `target()` name existing fields in
+ * `sourceKey` and `targetKey`. Resolves to `unknown` when they do, so a
+ * manifest passes unchanged; otherwise to a property describing the error.
+ * @internal
+ */
+export type RelationKeyCheck<Manifest extends ModelManifest> = [
+  RelationKeyError<Manifest, NonNullable<Manifest['relations']>[number]>,
+] extends [never]
+  ? unknown
+  : {
+      readonly relationKeyError: RelationKeyError<
+        Manifest,
+        NonNullable<Manifest['relations']>[number]
+      >;
+    };
 
 /**
  * Infer persisted data fields from the schema definition, as reads return
