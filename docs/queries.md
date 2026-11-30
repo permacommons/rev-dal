@@ -447,6 +447,30 @@ The DAL provides `Model.loadManyRelated()` for efficiently loading direct relati
 and many-to-many associations through junction tables. This is especially useful
 when hydrating lists of records with their related data (the "N+1 query" problem).
 
+### Loading relations with getJoin()
+
+`getJoin({ relation: true })` joins a to-one relation inline and batch-loads a
+to-many relation; `getJoin({ relation: {} })` always batch-loads it. Either way,
+a to-one relation is its target model instance or `null`, and a to-many
+relation is an array of instances. For relations declared with a typed
+`target()`, the returned instances' types include these properties.
+
+Pass `fields` to batch-load only some of the target's fields:
+
+```typescript
+const page = await Notification.filterWhere({ userId })
+  .getJoin({ actor: { fields: ['displayName'] } })
+  .chronologicalFeed({ cursorField: 'createdAt', tieBreaker: 'id', limit: 20 });
+
+page.rows[0].actor; // Readonly<{ id: string; displayName: string }> | null
+```
+
+The relation is then a plain read-only row of the listed fields and the target
+field the relation joins on, not a model instance. Fields must be persisted and
+not sensitive. `fields` composes with an `_apply` callback's filters, ordering
+and limit, but not with `without()`. Revision guards on the target still
+apply, and feed cursors and pagination are unaffected.
+
 ### Filtering relation history
 
 In a `getJoin()` relation's `_apply` callback, use `filterWhere()` for

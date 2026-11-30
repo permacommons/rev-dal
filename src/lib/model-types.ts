@@ -390,22 +390,79 @@ export type InstanceMethod<TInstance extends ModelInstance = ModelInstance> = (
   ...args: unknown[]
 ) => unknown;
 
+/**
+ * A relation with a typed `target()`: the target model and the target field
+ * the relation joins on.
+ */
+export interface BatchRelation<Target = unknown, Key extends string = string> {
+  readonly target: Target;
+  readonly key: Key;
+}
+
+/** Selectable data of each typed relation target. */
+export type BatchRelationData<TBatchData extends Record<string, BatchRelation>> = {
+  [Name in keyof TBatchData]: SelectableModelData<TBatchData[Name]['target']>;
+};
+
+type RelationTargetInstance<Relation extends BatchRelation> = Relation['target'] extends {
+  prototype: infer Instance;
+}
+  ? Instance
+  : unknown;
+
 export type FilterWhereJoinSpec<
   TRelations extends string,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
 > = keyof TBatchData extends never
   ? Partial<Record<TRelations, boolean | JsonObject>>
   : {
       [Name in TRelations]?:
         | boolean
         | (JsonObject & {
+            /** Load only these target fields, plus the key, as plain read-only rows. */
+            fields?: Name extends keyof TBatchData
+              ? readonly FieldName<BatchRelationData<TBatchData>[Name]>[]
+              : readonly string[];
             _apply?: (
               builder: JoinApplyBuilder<
-                Name extends keyof TBatchData ? TBatchData[Name] : JsonObject
+                Name extends keyof TBatchData ? BatchRelationData<TBatchData>[Name] : JsonObject
               >
             ) => unknown;
           });
     };
+
+/** What a relation named in `getJoin()` adds to each returned instance. */
+type JoinedValue<Relation extends BatchRelation, Spec> = Spec extends {
+  fields: readonly (infer Field extends string)[];
+}
+  ? Readonly<
+      Pick<
+        SelectableModelData<Relation['target']>,
+        Extract<Field | Relation['key'], keyof SelectableModelData<Relation['target']>>
+      >
+    >
+  : RelationTargetInstance<Relation>;
+
+/**
+ * Relations loaded by `getJoin(spec)`: a to-one relation is its target or
+ * `null`, a to-many relation an array. Relations without a typed target are
+ * left as they are.
+ */
+export type JoinedRelations<
+  Spec,
+  TBatchData extends Record<string, BatchRelation>,
+  TRelationData extends Record<string, JsonObject>,
+> = {
+  [Name in keyof Spec as Name extends keyof TBatchData
+    ? Spec[Name] extends false | undefined
+      ? never
+      : Name
+    : never]: Name extends keyof TBatchData
+    ? Name extends keyof TRelationData
+      ? JoinedValue<TBatchData[Name], Spec[Name]> | null
+      : JoinedValue<TBatchData[Name], Spec[Name]>[]
+    : never;
+};
 
 export type ModelViewBuilder<
   TData extends JsonObject,
@@ -705,7 +762,7 @@ export interface FilterWhereQueryBuilder<
   TInstance extends ModelInstance<TData, TVirtual>,
   TRelations extends string = string,
   TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
   THasRevisions extends boolean = boolean,
 > extends PromiseLike<TInstance[]> {
   and(
@@ -901,12 +958,12 @@ export interface FilterWhereQueryBuilder<
    * automatically selects inline join for one-to-one or batch loader for
    * one-to-many based on the relation's cardinality in the manifest.
    */
-  getJoin(
-    joinSpec: FilterWhereJoinSpec<TRelations, TBatchData>
+  getJoin<const Spec extends FilterWhereJoinSpec<TRelations, TBatchData>>(
+    joinSpec: Spec
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
-    TInstance,
+    TInstance & JoinedRelations<Spec, TBatchData, TRelationData>,
     TRelations,
     TRelationData,
     TBatchData,
@@ -916,10 +973,13 @@ export interface FilterWhereQueryBuilder<
    * Filter on a field of a relation's target. With the default `=`
    * comparison, the value is typed from that field; `null` matches `IS NULL`.
    */
-  whereRelated<Name extends TRelations, Field extends RelatedField<TBatchData, Name>>(
+  whereRelated<
+    Name extends TRelations,
+    Field extends RelatedField<BatchRelationData<TBatchData>, Name>,
+  >(
     relation: Name,
     field: Field,
-    value: RelatedValue<TBatchData, Name, Field>
+    value: RelatedValue<BatchRelationData<TBatchData>, Name, Field>
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -931,7 +991,7 @@ export interface FilterWhereQueryBuilder<
   >;
   whereRelated<Name extends TRelations>(
     relation: Name,
-    field: RelatedField<TBatchData, Name>,
+    field: RelatedField<BatchRelationData<TBatchData>, Name>,
     value: unknown,
     operator: RelatedComparison
   ): FilterWhereQueryBuilder<
@@ -1037,7 +1097,7 @@ export interface ModelConstructor<
   TInstance extends ModelInstance<TData, TVirtual> = ModelInstance<TData, TVirtual>,
   TRelations extends string = string,
   TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
   THasRevisions extends boolean = boolean,
 > {
   new (data?: Partial<TData & TVirtual>): TInstance;
@@ -1135,7 +1195,7 @@ export interface VersionedModelConstructor<
   >,
   TRelations extends string = string,
   TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
 > extends ModelConstructor<
     TData,
     TVirtual,

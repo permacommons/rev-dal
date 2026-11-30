@@ -19,6 +19,7 @@ import { SqlResultColumns } from '../sql-results.js';
 import { ArrayType } from '../type.js';
 import { SqlAliases, sqlTableReference } from './aliases.js';
 import type { ComplexJoinSpec, RelationJoinInfo } from './join-planning.js';
+import { joinTargetKeyField } from './join-planning.js';
 import type { SortDirection } from './options.js';
 import { assertRowCount, normalizeSortDirection } from './options.js';
 
@@ -251,8 +252,15 @@ export async function processComplexJoin(
       )
     : [];
 
-  const { query, params, joinSourceAlias, joinRankAlias, omitAfterQuery } =
-    builder._buildComplexJoinQuery(relationName, joinInfo, sourceValues, spec, wildcardColumns);
+  const { query, params, joinSourceAlias, joinRankAlias, omitAfterQuery, readFields } =
+    builder._buildComplexJoinQuery(
+      relationName,
+      joinInfo,
+      sourceValues,
+      spec,
+      wildcardColumns,
+      joinSpec.fields
+    );
 
   const relatedResult = await builder._query(query, params);
   const groupedRows = builder._groupRelatedRows(
@@ -261,7 +269,13 @@ export async function processComplexJoin(
     joinRankAlias,
     omitAfterQuery
   );
-  builder._assignJoinResults(mainRows, relationName, joinInfo, groupedRows);
+  builder._assignJoinResults(
+    mainRows,
+    relationName,
+    joinInfo,
+    groupedRows,
+    readFields && (row => Object.freeze(readFields(row)))
+  );
 }
 
 export function extractJoinSourceValues(
@@ -477,7 +491,8 @@ export function buildComplexJoinQuery(
   joinInfo: RelationJoinInfo,
   sourceValues: unknown[],
   spec: JoinApplySpec | null = null,
-  wildcardColumns: string[] = []
+  wildcardColumns: string[] = [],
+  fields?: readonly string[]
 ) {
   const params: unknown[] = [sourceValues];
   const nextParam = (value: unknown) => {
@@ -496,7 +511,23 @@ export function buildComplexJoinQuery(
     typeof relatedModel?.getSafeColumnNames === 'function' ? relatedModel.getSafeColumnNames() : [];
   let selectList: string[];
   let omitAfterQuery: string[] = [];
-  if (safeColumns.length > 0) {
+  const metadata = new SqlResultColumns([...safeColumns, ...wildcardColumns]);
+  let readFields: ((row: Record<string, unknown>) => Record<string, unknown>) | undefined;
+  if (fields) {
+    // Validated by addComplexJoin(); the target key is always loaded.
+    if (!relatedModel)
+      throw new TypeError(`Related model not found for relation '${relationName}'.`);
+    if (spec?.without.length) {
+      throw new TypeError(
+        `getJoin() fields for '${relationName}' cannot be combined with without().`
+      );
+    }
+    const key = joinTargetKeyField(relatedModel, joinInfo.targetColumn);
+    readFields = metadata.select([...(key ? [key] : []), ...fields], field =>
+      columnReference(relatedModel._getDbFieldName(field), 'configured-identifier', targetAlias)
+    );
+    selectList = [];
+  } else if (safeColumns.length > 0) {
     const omitted = new Set((spec?.without ?? []).map(resolve));
     selectList = safeColumns
       .filter(column => !omitted.has(column))
@@ -506,7 +537,6 @@ export function buildComplexJoinQuery(
     omitAfterQuery = spec?.without ?? [];
   }
 
-  const metadata = new SqlResultColumns([...safeColumns, ...wildcardColumns]);
   const isThrough = joinInfo.type === 'through';
   const sourceExpr = isThrough
     ? `${throughAlias}.${joinInfo.joinTableSourceColumn}`
@@ -573,7 +603,7 @@ export function buildComplexJoinQuery(
     query = `SELECT ${columns.join(', ')} ${from}${where(`${sourceExpr} = ANY($1)`)}${order}`;
   }
 
-  return { query, params, joinSourceAlias, joinRankAlias, omitAfterQuery };
+  return { query, params, joinSourceAlias, joinRankAlias, omitAfterQuery, readFields };
 }
 
 export function groupRelatedRows(
@@ -621,9 +651,12 @@ export function assignJoinResults(
   mainRows: Array<Record<string, unknown>>,
   relationName: string,
   joinInfo: RelationJoinInfo,
-  groupedRows: Map<unknown, Record<string, unknown>[]>
+  groupedRows: Map<unknown, Record<string, unknown>[]>,
+  materialize?: (row: Record<string, unknown>) => unknown
 ) {
   const RelatedModel = builder._getRelatedModel(relationName, joinInfo);
+  const toResult =
+    materialize ?? ((row: Record<string, unknown>) => instantiateRelated(RelatedModel, row));
   const expectsArray = joinInfo.isArray !== false && joinInfo.cardinality !== 'one';
   const sourceColumn = joinInfo.sourceColumn || 'id';
 
@@ -632,10 +665,10 @@ export function assignJoinResults(
     const related = joinKey === undefined || joinKey === null ? [] : groupedRows.get(joinKey) || [];
 
     if (expectsArray) {
-      mainRow[relationName] = related.map(row => instantiateRelated(RelatedModel, row));
+      mainRow[relationName] = related.map(toResult);
     } else {
       const match = related[0] || null;
-      mainRow[relationName] = match ? instantiateRelated(RelatedModel, match) : null;
+      mainRow[relationName] = match ? toResult(match) : null;
     }
   }
 }

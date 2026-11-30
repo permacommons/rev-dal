@@ -446,10 +446,11 @@ class FilterWhereBuilder<
     };
   }
 
-  getJoin(joinSpec: FilterWhereJoinSpec<TRelations>): this {
-    this._builder.getJoin(joinSpec);
-    return this;
-  }
+  getJoin: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['getJoin'] =
+    joinSpec => {
+      this._builder.getJoin(joinSpec);
+      return this as never;
+    };
 
   whereIn(
     field: Extract<keyof TData, string>,

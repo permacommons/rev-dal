@@ -1082,9 +1082,18 @@ class QueryBuilder<
     joinInfo: RelationJoinInfo,
     sourceValues: unknown[],
     spec: JoinApplySpec | null = null,
-    wildcardColumns: string[] = []
+    wildcardColumns: string[] = [],
+    fields?: readonly string[]
   ) {
-    return buildComplexJoinQuery(this, relationName, joinInfo, sourceValues, spec, wildcardColumns);
+    return buildComplexJoinQuery(
+      this,
+      relationName,
+      joinInfo,
+      sourceValues,
+      spec,
+      wildcardColumns,
+      fields
+    );
   }
 
   _groupRelatedRows(
@@ -1100,9 +1109,10 @@ class QueryBuilder<
     mainRows: Array<Record<string, unknown>>,
     relationName: string,
     joinInfo: RelationJoinInfo,
-    groupedRows: Map<unknown, Record<string, unknown>[]>
+    groupedRows: Map<unknown, Record<string, unknown>[]>,
+    materialize?: (row: Record<string, unknown>) => unknown
   ) {
-    return assignJoinResults(this, mainRows, relationName, joinInfo, groupedRows);
+    return assignJoinResults(this, mainRows, relationName, joinInfo, groupedRows, materialize);
   }
 
   private _instantiateRelated(

@@ -1,6 +1,7 @@
 import type { ModelSchemaField } from './model.js';
 import type { StaticMethod } from './model-initializer.js';
 import type {
+  BatchRelation,
   InstanceMethod,
   JsonObject,
   ModelConstructor,
@@ -152,13 +153,22 @@ type InferToOneData<Manifest extends ModelManifest> = {
     : JsonObject;
 };
 
+/** The field a relation joins on in its target: `targetKey`, or `id` by default. */
+type RelationTargetKey<Relation> = Relation extends { targetColumn: string }
+  ? never
+  : Relation extends { targetKey: infer Key extends string }
+    ? Key
+    : 'id';
+
 type InferBatchData<Manifest extends ModelManifest> = {
   [Relation in NonNullable<Manifest['relations']>[number] as Relation extends {
     name: infer Name extends string;
     target: () => unknown;
   }
     ? Name
-    : never]: Relation extends { target: () => infer Target } ? SelectableModelData<Target> : never;
+    : never]: Relation extends { target: () => infer Target }
+    ? BatchRelation<Target, RelationTargetKey<Relation>>
+    : never;
 };
 
 /** Names a source key may use: persisted fields and declared column mappings. */
