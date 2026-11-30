@@ -148,7 +148,19 @@ export class Type<TBase, TRequired extends boolean = false> {
 /**
  * String type definition with common helpers.
  */
-export class StringType<TRequired extends boolean = false> extends Type<string, TRequired> {
+/**
+ * The value type of `enum(values)`: the union of the values when they are a
+ * literal tuple (`as const`), otherwise the current value type.
+ */
+type EnumValue<
+  Values extends readonly string[],
+  Current extends string,
+> = string extends Values[number] ? Current : Values[number];
+
+export class StringType<
+  TRequired extends boolean = false,
+  TValue extends string = string,
+> extends Type<TValue, TRequired> {
   maxLength: number | null;
   minLength: number | null;
   enumValues: string[] | null;
@@ -170,8 +182,16 @@ export class StringType<TRequired extends boolean = false> extends Type<string, 
     return this;
   }
 
-  enum(values: string | string[]): this {
-    this.enumValues = Array.isArray(values) ? values : [values];
+  /**
+   * Restrict the field to the given values. With a literal tuple
+   * (`['a', 'b'] as const`), the field's type narrows to their union.
+   */
+  enum<Values extends readonly string[]>(
+    values: Values
+  ): StringType<TRequired, EnumValue<Values, TValue>>;
+  enum(value: string): this;
+  enum(values: string | readonly string[]): this {
+    this.enumValues = typeof values === 'string' ? [values] : [...values];
     return this;
   }
 
@@ -204,16 +224,16 @@ export class StringType<TRequired extends boolean = false> extends Type<string, 
     return this;
   }
 
-  override required<T extends boolean = true>(isRequired = true as T): StringType<T> {
+  override required<T extends boolean = true>(isRequired = true as T): StringType<T, TValue> {
     super.required(isRequired);
-    return this as unknown as StringType<T>;
+    return this as unknown as StringType<T, TValue>;
   }
 
-  override validate(value: unknown, fieldName = 'field'): TypeOutput<string, TRequired> {
+  override validate(value: unknown, fieldName = 'field'): TypeOutput<TValue, TRequired> {
     this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
-      return value as TypeOutput<string, TRequired>;
+      return value as TypeOutput<TValue, TRequired>;
     }
 
     if (typeof value !== 'string') {
@@ -232,8 +252,8 @@ export class StringType<TRequired extends boolean = false> extends Type<string, 
       throw new ValidationError(`${fieldName} must be one of: ${this.enumValues.join(', ')}`);
     }
 
-    this.runValidators(value, fieldName);
-    return value as TypeOutput<string, TRequired>;
+    this.runValidators(value as TValue, fieldName);
+    return value as TypeOutput<TValue, TRequired>;
   }
 }
 

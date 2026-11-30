@@ -362,6 +362,23 @@ the primary key, so every row read back has one. An unsaved instance from
 `new Model(data)` has no database-filled values, such as a generated `id` or
 `createdAt`, until it is saved.
 
+`types.string().enum(values)` restricts a field to the listed values at
+runtime. Pass the values as a literal tuple to narrow the field's type to their
+union, which then applies to instances, `filterWhere()` literals and operators,
+projections, defaults, and create, update and `returning` data:
+
+```ts
+const jobStatuses = ['pending', 'processing', 'processed', 'failed'] as const;
+
+schema: {
+  status: types.string().enum(jobStatuses).required(),
+  // status: 'pending' | 'processing' | 'processed' | 'failed'
+},
+```
+
+Without `as const`, or with a single value (`enum('value')`), the field stays
+typed as `string`.
+
 The following helpers derive model types from manifests:
 
 - **Low-level helpers** (internal):
