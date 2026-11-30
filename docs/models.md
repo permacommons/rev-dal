@@ -332,9 +332,35 @@ Conflict values must be non-null. Defaults and validation apply, and
 
 ### Type Inference
 
-Manifests drive all type inference. With TypeScript's `strictNullChecks` enabled,
-required schema fields infer their value type, while optional fields also allow
-`null` and `undefined`. Defaults do not by themselves mark a field as required.
+Manifests drive all type inference. With TypeScript's `strictNullChecks`
+enabled, a field's type depends on how it is declared:
+
+| Declaration | Read (instances, projections, `returning`) | Create and update data |
+| --- | --- | --- |
+| `types.date()` | `Date \| null \| undefined` | optional, may be `null` |
+| `types.date().required()` | `Date` | must not be `null` |
+| `types.date().notNull()` | `Date` | optional, must not be `null` |
+| `id` (any type) | always present | optional, must not be `null` |
+
+Use `notNull()` for columns that are `NOT NULL` in the database but may be
+omitted on create, because a `default()` or a database default fills them:
+
+```ts
+schema: {
+  id: types.string().uuid(4), // UUID PRIMARY KEY DEFAULT gen_random_uuid()
+  availableAt: types.date().notNull().default(() => new Date()),
+  createdAt: types.date().notNull(), // NOT NULL DEFAULT NOW()
+},
+```
+
+`notNull()` is a declaration about the table, like `hasRevisions`; it does not
+add a database constraint. Validation rejects `null` for such fields, and
+`create()` and `save()` return the values the database filled in. A
+`default()` alone does not make a field present on reads, since an explicit
+`null` or a row written by SQL can still store `NULL`. rev-dal treats `id` as
+the primary key, so every row read back has one. An unsaved instance from
+`new Model(data)` has no database-filled values, such as a generated `id` or
+`createdAt`, until it is saved.
 
 The following helpers derive model types from manifests:
 

@@ -161,7 +161,9 @@ type InferBatchData<Manifest extends ModelManifest> = {
 };
 
 /**
- * Infer persisted data fields from the schema definition.
+ * Infer persisted data fields from the schema definition, as reads return
+ * them. The primary key `id` and fields declared with `notNull()` are always
+ * present; writes take `Partial` data, so those fields stay optional there.
  */
 export type InferData<Schema extends Record<string, ModelSchemaField>> = {
   -readonly [K in keyof Schema as Schema[K] extends { isVirtual: true }
@@ -169,7 +171,11 @@ export type InferData<Schema extends Record<string, ModelSchemaField>> = {
     : K]: Schema[K] extends {
     validate(value: unknown): infer T;
   }
-    ? T
+    ? K extends 'id'
+      ? NonNullable<T>
+      : Schema[K] extends { isNotNull: true }
+        ? NonNullable<T>
+        : T
     : unknown;
 };
 

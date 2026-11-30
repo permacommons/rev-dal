@@ -14,6 +14,11 @@ export type InferFieldValue<Field extends SchemaFieldLike> = Field extends {
   ? TValue
   : never;
 
+/** Marks a schema field whose column is declared `NOT NULL`; see `notNull()`. */
+export interface NotNullField {
+  readonly isNotNull: true;
+}
+
 /**
  * Base type class used for declarative schema definitions.
  */
@@ -25,6 +30,7 @@ export class Type<TBase, TRequired extends boolean = false> {
   hasDefault: boolean;
   isSensitive: boolean;
   isVirtual: boolean;
+  isNotNull: boolean;
 
   constructor(options: Record<string, unknown> = {}) {
     this.options = options;
@@ -34,6 +40,7 @@ export class Type<TBase, TRequired extends boolean = false> {
     this.hasDefault = false;
     this.isSensitive = false;
     this.isVirtual = false;
+    this.isNotNull = false;
   }
 
   /**
@@ -55,6 +62,16 @@ export class Type<TBase, TRequired extends boolean = false> {
   }
 
   /**
+   * Declare that the database column is `NOT NULL`. The field may still be
+   * omitted on create, for a `default()` or a database default to fill, but
+   * it is never null: reads type it as present and validation rejects `null`.
+   */
+  notNull(): this & NotNullField {
+    this.isNotNull = true;
+    return this as this & NotNullField;
+  }
+
+  /**
    * Configure a default value (or factory) for the field.
    */
   default(value: TypeOutput<TBase, TRequired> | (() => TypeOutput<TBase, TRequired>)): this {
@@ -69,6 +86,16 @@ export class Type<TBase, TRequired extends boolean = false> {
   sensitive(isSensitive = true): this {
     this.isSensitive = isSensitive;
     return this;
+  }
+
+  /** Reject a missing value for required fields and `null` for not-null fields. */
+  protected assertPresent(value: unknown, fieldName: string): void {
+    if (this._required && (value === null || value === undefined)) {
+      throw new ValidationError(`${fieldName} is required`);
+    }
+    if (this.isNotNull && value === null) {
+      throw new ValidationError(`${fieldName} cannot be null`);
+    }
   }
 
   protected runValidators(value: TBase, fieldName: string): void {
@@ -92,9 +119,7 @@ export class Type<TBase, TRequired extends boolean = false> {
    * Validate the supplied value and return the normalized result.
    */
   validate(value: unknown, fieldName = 'field'): TypeOutput<TBase, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<TBase, TRequired>;
@@ -185,9 +210,7 @@ export class StringType<TRequired extends boolean = false> extends Type<string, 
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<string, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<string, TRequired>;
@@ -250,9 +273,7 @@ export class NumberType<TRequired extends boolean = false> extends Type<number, 
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<number, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<number, TRequired>;
@@ -289,9 +310,7 @@ export class BooleanType<TRequired extends boolean = false> extends Type<boolean
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<boolean, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<boolean, TRequired>;
@@ -316,9 +335,7 @@ export class DateType<TRequired extends boolean = false> extends Type<Date, TReq
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<Date, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<Date, TRequired>;
@@ -366,9 +383,7 @@ export class ArrayType<
     value: unknown,
     fieldName = 'field'
   ): TypeOutput<Array<InferFieldValue<TElementField>>, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<Array<InferFieldValue<TElementField>>, TRequired>;
@@ -412,9 +427,7 @@ export class ObjectType<TValue = unknown, TRequired extends boolean = false> ext
     value: unknown,
     fieldName = 'field'
   ): TypeOutput<Record<string, TValue>, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<Record<string, TValue>, TRequired>;
@@ -455,9 +468,7 @@ export class VirtualType<TValue = unknown, TRequired extends boolean = false> ex
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<TValue, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<TValue, TRequired>;
