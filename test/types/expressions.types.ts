@@ -83,3 +83,63 @@ Post.create({ title: 'x', titleWords: 1 });
 Post.filterWhere({ id: 'x' }).update({ titleWords: 1 });
 // @ts-expect-error Expression fields cannot be returned from updates
 Post.filterWhere({ id: 'x' }).update({ title: 'y' }, { returning: ['titleWords'] });
+
+// Relation aggregates (#54) are typed from the relation's target.
+const Comment = referenceModel({
+  tableName: 'comments',
+  hasRevisions: true,
+  schema: {
+    id: types.string().uuid(4),
+    threadId: types.string(),
+    score: types.number(),
+    createdAt: types.date().notNull(),
+  },
+} as const satisfies ModelManifest);
+
+const Thread = referenceModel({
+  tableName: 'threads',
+  hasRevisions: false,
+  schema: { id: types.string().uuid(4), title: types.string() },
+  relations: [
+    { name: 'comments', target: () => Comment, targetKey: 'threadId', cardinality: 'many' },
+  ],
+  expressions: {
+    commentCount: types.count('comments'),
+    lastCommentAt: types.max('comments', 'createdAt'),
+    totalScore: types.sum('comments', 'score'),
+  },
+} as const satisfies ModelManifest);
+
+const threads = Thread.filterWhere({ commentCount: Thread.ops.gt(0) })
+  .orderBy('lastCommentAt', 'DESC')
+  .select('id', 'commentCount', 'lastCommentAt', 'totalScore');
+type _threads = Expect<
+  Equal<
+    Awaited<typeof threads>[number],
+    {
+      readonly id: string;
+      readonly commentCount: number;
+      readonly lastCommentAt: Date | null;
+      readonly totalScore: number | null;
+    }
+  >
+>;
+
+const unknownRelation = {
+  tableName: 'threads',
+  hasRevisions: false,
+  schema: { id: types.string().uuid(4) },
+  relations: [
+    { name: 'comments', target: () => Comment, targetKey: 'threadId', cardinality: 'many' },
+  ],
+  expressions: { count: types.count('replies') },
+} as const satisfies ModelManifest;
+// @ts-expect-error Aggregates require a declared to-many relation
+referenceModel(unknownRelation);
+
+const unknownField = {
+  ...unknownRelation,
+  expressions: { latest: types.max('comments', 'created_at') },
+} as const satisfies ModelManifest;
+// @ts-expect-error Aggregated fields must exist on the target
+referenceModel(unknownField);

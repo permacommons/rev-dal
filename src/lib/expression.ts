@@ -41,6 +41,49 @@ export class ExpressionType<TValue = unknown> {
   }
 }
 
+export type RelationAggregateFunction = 'COUNT' | 'MIN' | 'MAX' | 'SUM' | 'AVG';
+
+/**
+ * Declaration of a relation aggregate: an expression field computing COUNT,
+ * MIN, MAX, SUM or AVG over each row's related rows through a declared
+ * to-many relation. Created by `types.count()`, `types.min()` and the like.
+ */
+export class RelationAggregateType<
+  Fn extends RelationAggregateFunction = RelationAggregateFunction,
+  Relation extends string = string,
+  Field extends string | undefined = string | undefined,
+> {
+  readonly isExpression = true as const;
+
+  constructor(
+    readonly fn: Fn,
+    readonly relation: Relation,
+    readonly field: Field
+  ) {
+    if (typeof relation !== 'string' || !relation) {
+      throw new TypeError(`types.${fn.toLowerCase()}() requires a relation name.`);
+    }
+    if (fn !== 'COUNT' && (typeof field !== 'string' || !field)) {
+      throw new TypeError(`types.${fn.toLowerCase()}() requires a field of the related model.`);
+    }
+  }
+}
+
+/** Join metadata a relation aggregate needs, resolved when first rendered. */
+export interface AggregateRelationInfo {
+  cardinality: string;
+  table: string;
+  hasRevisions: boolean;
+  sourceColumn: string;
+  targetColumn: string;
+  joinTable?: string;
+  joinTableSourceColumn?: string;
+  joinTableTargetColumn?: string;
+  target:
+    | (ExpressionModel & { getExpressionField?(name: string): CompiledExpression | undefined })
+    | null;
+}
+
 /** Model metadata an expression needs to resolve its columns. */
 export interface ExpressionModel {
   schema: Record<string, { isVirtual?: boolean; isSensitive?: boolean }>;
@@ -133,4 +176,91 @@ export function compileExpression(
       return `(${text.trim()})`;
     },
   });
+}
+
+const AGGREGATE_ALIAS = '_rev_dal_agg';
+const AGGREGATE_JUNCTION_ALIAS = '_rev_dal_agg_j';
+
+/**
+ * Prepare a relation aggregate. The relation and its target are resolved when
+ * the aggregate is first rendered, since targets may register after the model
+ * declaring it.
+ */
+export function compileRelationAggregate(
+  name: string,
+  declaration: RelationAggregateType,
+  owner: { tableName: string },
+  resolveRelation: (relation: string) => AggregateRelationInfo | null
+): CompiledExpression {
+  let prepared: { sql: (table: string) => string; isSensitive: boolean } | undefined;
+  const prepare = () => {
+    if (prepared) return prepared;
+    const info = resolveRelation(declaration.relation);
+    if (!info) {
+      throw new TypeError(
+        `Expression field '${name}' aggregates '${declaration.relation}', which is not a declared relation.`
+      );
+    }
+    if (info.cardinality === 'one') {
+      throw new TypeError(
+        `Expression field '${name}' requires a to-many relation; '${declaration.relation}' is to-one.`
+      );
+    }
+    let value = '*';
+    let isSensitive = false;
+    if (declaration.field !== undefined) {
+      const { target } = info;
+      if (!target) {
+        throw new TypeError(
+          `Expression field '${name}' requires a registered model for relation '${declaration.relation}'.`
+        );
+      }
+      const field = declaration.field;
+      const definition = Object.hasOwn(target.schema, field) ? target.schema[field] : undefined;
+      const expression = definition === undefined ? target.getExpressionField?.(field) : undefined;
+      if ((!definition || definition.isVirtual) && !expression) {
+        throw new TypeError(
+          `Expression field '${name}' aggregates '${declaration.relation}.${field}', which is not a persisted or expression field.`
+        );
+      }
+      value = expression
+        ? expression.render(AGGREGATE_ALIAS)
+        : columnReference(target._getDbFieldName(field), 'configured-identifier', AGGREGATE_ALIAS);
+      isSensitive = expression ? expression.isSensitive : Boolean(definition?.isSensitive);
+    }
+    const aggregate =
+      declaration.fn === 'COUNT'
+        ? 'COUNT(*)::int'
+        : declaration.fn === 'SUM' || declaration.fn === 'AVG'
+          ? `${declaration.fn}(${value})::float8`
+          : `${declaration.fn}(${value})`;
+    const guards = info.hasRevisions
+      ? [`${AGGREGATE_ALIAS}._old_rev_of IS NULL`, `${AGGREGATE_ALIAS}._rev_deleted IS NOT TRUE`]
+      : [];
+    const through = info.joinTable && info.joinTableSourceColumn && info.joinTableTargetColumn;
+    const from = through
+      ? `${info.table} ${AGGREGATE_ALIAS} JOIN ${info.joinTable} ${AGGREGATE_JUNCTION_ALIAS} ON ${AGGREGATE_JUNCTION_ALIAS}.${info.joinTableTargetColumn} = ${AGGREGATE_ALIAS}.${info.targetColumn}`
+      : `${info.table} ${AGGREGATE_ALIAS}`;
+    const correlated = through
+      ? `${AGGREGATE_JUNCTION_ALIAS}.${info.joinTableSourceColumn}`
+      : `${AGGREGATE_ALIAS}.${info.targetColumn}`;
+    prepared = {
+      isSensitive,
+      sql: table =>
+        `(SELECT ${aggregate} FROM ${from} WHERE ${[
+          `${correlated} = ${table}.${info.sourceColumn}`,
+          ...guards,
+        ].join(' AND ')})`,
+    };
+    return prepared;
+  };
+  return {
+    name,
+    get isSensitive() {
+      return prepare().isSensitive;
+    },
+    render(table?: string) {
+      return prepare().sql(table ?? owner.tableName);
+    },
+  };
 }

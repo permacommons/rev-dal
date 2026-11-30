@@ -1,7 +1,12 @@
 import isUUID from 'is-uuid';
 import { cloneRowValue } from './clone.js';
 import { convertPostgreSQLError, DocumentNotFound, RevisionConflictError } from './errors.js';
-import { type CompiledExpression, compileExpression } from './expression.js';
+import {
+  type CompiledExpression,
+  compileExpression,
+  compileRelationAggregate,
+  RelationAggregateType,
+} from './expression.js';
 import type {
   DataAccessLayer,
   DeleteOptions,
@@ -445,6 +450,28 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
       );
     }
     if (!(runtime._expressions instanceof Map)) runtime._expressions = new Map();
+    if (declaration instanceof RelationAggregateType) {
+      if (!runtime._relations?.has(declaration.relation)) {
+        throw new TypeError(
+          `Expression field '${name}' aggregates '${declaration.relation}', which is not a declared relation of '${runtime.tableName}'.`
+        );
+      }
+      runtime._expressions.set(
+        name,
+        compileRelationAggregate(name, declaration, runtime, relation => {
+          const builder = new QueryBuilder(runtime, runtime.dal);
+          const join = builder._getJoinInfo(relation);
+          if (!join) return null;
+          if (join.targetConditionKind === 'custom' || join.junctionConditionKind === 'custom') {
+            throw new TypeError(
+              `Expression field '${name}' cannot aggregate '${relation}', which has a custom join condition.`
+            );
+          }
+          return { ...join, target: builder._getRelatedModel(relation, join) };
+        })
+      );
+      return;
+    }
     runtime._expressions.set(name, compileExpression(name, declaration, runtime));
   }
 

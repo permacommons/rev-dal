@@ -1,4 +1,4 @@
-import type { ExpressionType } from './expression.js';
+import type { ExpressionType, RelationAggregateType } from './expression.js';
 import type { ModelSchemaField } from './model.js';
 import type { StaticMethod } from './model-initializer.js';
 import type {
@@ -72,7 +72,7 @@ export interface ModelManifest<
    * declared with `types.expression<T>()` and evaluated by PostgreSQL when a
    * query names them. They are read-only and not loaded by default.
    */
-  expressions?: Record<string, ExpressionType>;
+  expressions?: Record<string, ExpressionType | RelationAggregateType>;
   views?: Record<string, ModelViewDefinition<ModelInstance>>;
   staticMethods?: StaticMethods &
     ThisType<InferConstructor<ModelManifest<Schema, HasRevisions, StaticMethods, InstanceMethods>>>;
@@ -221,14 +221,14 @@ type RelationKeyError<Manifest extends ModelManifest, Relation> = [Relation] ext
  * @internal
  */
 export type RelationKeyCheck<Manifest extends ModelManifest> = [
-  RelationKeyError<Manifest, NonNullable<Manifest['relations']>[number]>,
+  | RelationKeyError<Manifest, NonNullable<Manifest['relations']>[number]>
+  | AggregateKeyError<Manifest>,
 ] extends [never]
   ? unknown
   : {
-      readonly relationKeyError: RelationKeyError<
-        Manifest,
-        NonNullable<Manifest['relations']>[number]
-      >;
+      readonly relationKeyError:
+        | RelationKeyError<Manifest, NonNullable<Manifest['relations']>[number]>
+        | AggregateKeyError<Manifest>;
     };
 
 /**
@@ -285,14 +285,65 @@ export type InferInstance<Manifest extends ModelManifest> = Manifest['hasRevisio
       ExtractInstanceMethods<Manifest> &
       ExpressionFieldCarrier<InferExpressions<Manifest>>;
 
+/** Selectable data of the target of a manifest's relation, if typed. */
+type ManifestRelationTargetData<Manifest extends ModelManifest, Relation> = Extract<
+  NonNullable<Manifest['relations']>[number],
+  { name: Relation }
+> extends { target: () => infer Target }
+  ? SelectableModelData<Target>
+  : never;
+
+type AggregateValue<
+  Manifest extends ModelManifest,
+  Declaration,
+> = Declaration extends RelationAggregateType<infer Fn, infer Relation, infer Field>
+  ? Fn extends 'COUNT'
+    ? number
+    : Fn extends 'SUM' | 'AVG'
+      ? number | null
+      : [ManifestRelationTargetData<Manifest, Relation>] extends [never]
+        ? unknown
+        : Field extends keyof ManifestRelationTargetData<Manifest, Relation>
+          ? NonNullable<ManifestRelationTargetData<Manifest, Relation>[Field]> | null
+          : unknown
+  : unknown;
+
 /** Value types of a manifest's expression fields. */
 export type InferExpressions<Manifest extends ModelManifest> = {
   -readonly [K in keyof NonNullable<Manifest['expressions']>]: NonNullable<
     Manifest['expressions']
   >[K] extends ExpressionType<infer TValue>
     ? TValue
-    : unknown;
+    : AggregateValue<Manifest, NonNullable<Manifest['expressions']>[K]>;
 };
+
+/** Relations an aggregate can use: declared to-many relations. */
+type AggregateRelationName<Manifest extends ModelManifest> = Extract<
+  NonNullable<Manifest['relations']>[number] extends infer Relation
+    ? Relation extends { name: infer Name extends string }
+      ? IsToOne<Manifest, Relation> extends true
+        ? never
+        : Name
+      : never
+    : never,
+  string
+>;
+
+type AggregateKeyError<Manifest extends ModelManifest> = {
+  [K in keyof NonNullable<Manifest['expressions']>]: NonNullable<
+    Manifest['expressions']
+  >[K] extends RelationAggregateType<infer Fn, infer Relation, infer Field>
+    ? Relation extends AggregateRelationName<Manifest>
+      ? Fn extends 'COUNT'
+        ? never
+        : [ManifestRelationTargetData<Manifest, Relation>] extends [never]
+          ? never
+          : Field extends keyof ManifestRelationTargetData<Manifest, Relation>
+            ? never
+            : `Expression '${K & string}': '${Field & string}' is not a field of relation '${Relation}'`
+      : `Expression '${K & string}': '${Relation}' is not a to-many relation of this model`
+    : never;
+}[keyof NonNullable<Manifest['expressions']>];
 
 type CreateFromRowStatic<Manifest extends ModelManifest> = {
   createFromRow(row: JsonObject): InferInstance<Manifest>;

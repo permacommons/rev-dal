@@ -1,5 +1,5 @@
 import { ValidationError } from './errors.js';
-import { type ExpressionBuilder, ExpressionType } from './expression.js';
+import { type ExpressionBuilder, ExpressionType, RelationAggregateType } from './expression.js';
 
 export type ValidatorFunction<TValue> = (value: TValue) => boolean | void;
 
@@ -524,6 +524,32 @@ const types = {
    * The type argument is the value the expression produces.
    */
   expression: <TValue>(build: ExpressionBuilder) => new ExpressionType<TValue>(build),
+  /**
+   * Declare an expression field counting each row's related rows through a
+   * to-many relation, with the target's revision guards applied.
+   */
+  count: <const Relation extends string>(relation: Relation) =>
+    new RelationAggregateType('COUNT', relation, undefined),
+  /** Declare an expression field with the smallest value of a related field. */
+  min: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('MIN', relation, field),
+  /** Declare an expression field with the largest value of a related field. */
+  max: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('MAX', relation, field),
+  /** Declare an expression field summing a numeric related field. */
+  sum: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('SUM', relation, field),
+  /** Declare an expression field averaging a numeric related field. */
+  avg: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('AVG', relation, field),
 
   // Compatibility alias for unconstrained fields.
   any: (options?: Record<string, unknown>) => new Type<unknown>(options),

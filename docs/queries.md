@@ -153,6 +153,36 @@ fields in `col()`, placeholders, other interpolations and names that clash with
 a schema field or relation throw. `toSQL()` shows each expression where it is
 used, wrapped in parentheses.
 
+#### Relation aggregates
+
+An expression field can also aggregate each row's related rows through a
+declared to-many relation:
+
+```ts
+expressions: {
+  commentCount: types.count('comments'),             // number
+  lastCommentAt: types.max('comments', 'createdAt'), // Date | null
+  firstCommentAt: types.min('comments', 'createdAt'),
+  totalScore: types.sum('comments', 'score'),        // number | null
+  averageScore: types.avg('comments', 'score'),
+},
+
+await Thread.filterWhere({ category })
+  .orderBy('lastCommentAt', 'DESC')
+  .limit(20)
+  .select('id', 'title', 'commentCount', 'lastCommentAt');
+```
+
+Each aggregate is a correlated subquery in the same statement, so it composes
+like any expression field. The target's revision guards apply inside it.
+A parent without related rows gets `0` for `count()` and `null` otherwise.
+`count()` returns a number, `sum()` and `avg()` numbers or `null`, and `min()`
+and `max()` the related field's type or `null`. The aggregated field may be a
+persisted or expression field of the target; an aggregate over a sensitive
+field is sensitive. Through relations are supported; relations with a custom
+join condition are not. The relation and field are checked in the types and
+when the aggregate is first used.
+
 ### Selecting fields without loading models
 
 Use `select(...fields)` as the final query-building step to fetch only the
