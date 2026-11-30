@@ -32,6 +32,7 @@ import type {
   ModelInstance,
   NumericKeys,
   ProjectedQuery,
+  RelatedComparison,
   RelationOrderOptions,
   RevisionDataRecord,
   RevisionPerDocumentOptions,
@@ -125,8 +126,7 @@ class FilterWhereBuilder<
       return null;
     }
 
-    const dbField = this._builder._resolveFieldName(field as string | symbol);
-    this._builder._assertResolvedField(dbField);
+    const dbField = this._builder._fieldColumn(field, 'filterWhere');
 
     if (isOperatorToken(value)) {
       return value.build({ builder: this._builder, field: dbField, mutate });
@@ -182,8 +182,7 @@ class FilterWhereBuilder<
       return null;
     }
 
-    const dbField = this._builder._resolveFieldName(field as string | symbol);
-    this._builder._assertResolvedField(dbField);
+    const dbField = this._builder._fieldColumn(field, 'revisionData');
 
     if (isOperatorToken(value)) {
       return value.build({ builder: this._builder, field: dbField, mutate });
@@ -335,12 +334,7 @@ class FilterWhereBuilder<
    * @param direction Sort direction
    */
   orderBy(field: Extract<keyof TData, string> | string, direction: 'ASC' | 'DESC' = 'ASC'): this {
-    const dbField = this._builder._resolveFieldName(field);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError('FilterWhereBuilder.orderBy requires a string column reference.');
-    }
-    this._builder.orderBy(dbField, direction);
+    this._builder.orderBy(field, direction);
     return this;
   }
 
@@ -423,20 +417,14 @@ class FilterWhereBuilder<
       );
     }
 
-    const dbField = this._builder._resolveFieldName(cursorField as string | symbol);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError(
-        'FilterWhereBuilder.chronologicalFeed requires a string column reference.'
-      );
-    }
+    const dbField = this._builder._fieldColumn(cursorField, 'chronologicalFeed');
 
     if (cursor !== undefined && cursor !== null) {
       const operator = direction === 'ASC' ? '>' : '<';
       this._builder._addWhereCondition(dbField, operator, cursor);
     }
 
-    this._builder.orderBy(dbField, direction);
+    this._builder.orderBy(cursorField as string, direction);
     this._builder.limit(normalizedLimit + 1);
 
     const results = await this._builder.run();
@@ -468,16 +456,16 @@ class FilterWhereBuilder<
     values: unknown[],
     options: { cast?: string } = {}
   ): this {
-    const dbField = this._builder._resolveFieldName(field);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError('FilterWhereBuilder.whereIn requires a string column reference.');
-    }
-    this._builder.whereIn(dbField, values, options);
+    this._builder.whereIn(this._builder._fieldColumn(field, 'whereIn'), values, options);
     return this;
   }
 
-  whereRelated(relation: TRelations, field: string, value: unknown, operator: string = '='): this {
+  whereRelated(
+    relation: TRelations,
+    field: string,
+    value: unknown,
+    operator: RelatedComparison = '='
+  ): this {
     (this._builder as QueryBuilder).whereRelated(relation as string, field, operator, value);
     return this;
   }
@@ -514,26 +502,12 @@ class FilterWhereBuilder<
   average(field: Extract<keyof TData, string>): Promise<number | null> {
     return this._call('average', async () => {
       this._ensureRevisionFilters();
-      const dbField = this._builder._resolveFieldName(field);
-      this._builder._assertResolvedField(dbField);
-      if (typeof dbField !== 'string') {
-        throw new TypeError('FilterWhereBuilder.average requires a string column reference.');
-      }
-      return this._builder.average(dbField);
+      return this._builder.average(this._builder._fieldColumn(field, 'average'));
     });
   }
 
   groupBy(fields: string | readonly string[]): this {
-    const fieldArray: readonly string[] = typeof fields === 'string' ? [fields] : fields;
-    const resolvedFields = fieldArray.map(field => {
-      const dbField = this._builder._resolveFieldName(field);
-      this._builder._assertResolvedField(dbField);
-      if (typeof dbField !== 'string') {
-        throw new TypeError('FilterWhereBuilder.groupBy requires string column references.');
-      }
-      return dbField;
-    });
-    this._builder.groupBy(resolvedFields);
+    this._builder.groupBy(fields);
     return this;
   }
 
@@ -543,18 +517,7 @@ class FilterWhereBuilder<
   ): Promise<Map<string, number>> {
     return this._call('aggregateGrouped', async () => {
       this._ensureRevisionFilters();
-      const resolvedOptions = { ...options };
-      if (options.aggregateField) {
-        const dbField = this._builder._resolveFieldName(options.aggregateField);
-        this._builder._assertResolvedField(dbField);
-        if (typeof dbField !== 'string') {
-          throw new TypeError(
-            'FilterWhereBuilder.aggregateGrouped requires a string column reference.'
-          );
-        }
-        resolvedOptions.aggregateField = dbField;
-      }
-      return this._builder.aggregateGrouped(func, resolvedOptions);
+      return this._builder.aggregateGrouped(func, options);
     });
   }
 

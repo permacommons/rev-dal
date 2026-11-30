@@ -469,6 +469,22 @@ type RelatedValue<Related, Name, Field> = Name extends keyof Related
     : unknown
   : unknown;
 
+/** Comparisons accepted by `whereRelated()`; values are always bound parameters. */
+export type RelatedComparison =
+  | '='
+  | '!='
+  | '<>'
+  | '<'
+  | '<='
+  | '>'
+  | '>='
+  | 'LIKE'
+  | 'NOT LIKE'
+  | 'ILIKE'
+  | 'NOT ILIKE'
+  | 'IS'
+  | 'IS NOT';
+
 export type AggregateFunction = 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX';
 
 /** `AVG` and `SUM` take numeric fields; `COUNT`, `MIN` and `MAX` take any field. */
@@ -917,7 +933,7 @@ export interface FilterWhereQueryBuilder<
     relation: Name,
     field: RelatedField<TBatchData, Name>,
     value: unknown,
-    operator: string
+    operator: RelatedComparison
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,

@@ -480,7 +480,7 @@ test('composite feeds reject to-many joins that duplicate root rows', async () =
     `INSERT INTO ${fixture.getTableName('label_children')} (label_id) VALUES ($1), ($1)`,
     [id]
   );
-  const query = Labels.filterWhere({ id }).whereRelated('children', 'label_id', id);
+  const query = Labels.filterWhere({ id }).whereRelated('children', 'labelId', id);
   await assert.rejects(
     query.chronologicalFeed({ cursorField: 'createdAt', tieBreaker: 'id', limit: 1 }),
     /inline joins/

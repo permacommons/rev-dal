@@ -13,9 +13,16 @@ import typesLib from '../src/lib/type.js';
 import type { RuntimeModel } from './helpers/dal-mocks.js';
 import {
   createMockDAL,
+  createMockModel,
   createQueryBuilderHarness,
   createQueryResult,
 } from './helpers/dal-mocks.js';
+
+const slugSchema = () =>
+  ({
+    id: typesLib.string(),
+    slug: typesLib.string(),
+  }) as unknown as ModelSchema<JsonObject, JsonObject>;
 
 type DefaultRecord = {
   id: string;
@@ -108,8 +115,8 @@ test('FilterWhere operator helpers build advanced predicates', () => {
     id: typesLib.string(),
     status: typesLib.string(),
     score: typesLib.number(),
-    created_on: typesLib.date(),
-    is_active: typesLib.boolean(),
+    createdOn: typesLib.date(),
+    isActive: typesLib.boolean(),
     metadata: typesLib.object(),
   } as unknown as ModelSchema<JsonObject, JsonObject>;
 
@@ -239,7 +246,7 @@ test('FilterWhere between participates in OR groups', () => {
 });
 
 test('whereRelated joins relation and applies predicate with camelCase field', () => {
-  const { qb } = createQueryBuilderHarness({
+  const { qb, dal } = createQueryBuilderHarness({
     relations: [
       {
         name: 'creator',
@@ -252,6 +259,15 @@ test('whereRelated joins relation and applies predicate with camelCase field', (
     ],
   });
 
+  createMockModel(dal, {
+    tableName: 'users',
+    schema: {
+      id: typesLib.string(),
+      isTrusted: typesLib.boolean(),
+    } as unknown as ModelSchema<JsonObject, JsonObject>,
+    camelToSnake: { isTrusted: 'is_trusted' },
+  });
+
   qb.whereRelated('creator', 'isTrusted', '=', true);
 
   assert.ok(qb._joins.some(join => join.includes('users')));
@@ -259,7 +275,7 @@ test('whereRelated joins relation and applies predicate with camelCase field', (
   if (!predicate || predicate.type !== 'basic') {
     assert.fail('Expected basic predicate for related join');
   }
-  assert.strictEqual(predicate.column, 'is_trusted');
+  assert.strictEqual(predicate.column, '"is_trusted"');
   assert.strictEqual(predicate.operator, '=');
   assert.strictEqual(predicate.value, true);
 });
@@ -271,7 +287,7 @@ test('chronologicalFeed applies revision guards, cursor predicate, and trims to 
   const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>({
     schema: {
       id: typesLib.string(),
-      created_on: typesLib.date(),
+      createdOn: typesLib.date(),
     } as unknown as ModelSchema<JsonObject, JsonObject>,
     camelToSnake: { createdOn: 'created_on' },
   });
@@ -389,7 +405,7 @@ test('chronologicalFeed short-circuits when limit is zero', async () => {
   const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>({
     schema: {
       id: typesLib.string(),
-      created_on: typesLib.date(),
+      createdOn: typesLib.date(),
     } as unknown as ModelSchema<JsonObject, JsonObject>,
     camelToSnake: { createdOn: 'created_on' },
   });
@@ -499,8 +515,8 @@ test('FilterWhereBuilder.revisionData applies revision predicates', () => {
   const schema = {
     id: typesLib.string(),
     name: typesLib.string(),
-    created_on: typesLib.string(),
-    _rev_id: typesLib.string(),
+    createdOn: typesLib.string(),
+    _revID: typesLib.string(),
   } as unknown as ModelSchema<JsonObject, JsonObject>;
 
   const { qb } = createQueryBuilderHarness<RevisionRecord, JsonObject, RevisionInstance, string>({
@@ -551,7 +567,12 @@ test('QueryBuilder supports between date ranges', () => {
 });
 
 test('QueryBuilder supports array contains operations', () => {
-  const { qb } = createQueryBuilderHarness();
+  const { qb } = createQueryBuilderHarness({
+    schema: {
+      id: typesLib.string(),
+      urls: typesLib.array(typesLib.string()),
+    } as unknown as ModelSchema<JsonObject, JsonObject>,
+  });
   const result = qb.contains('urls', 'https://example.com');
 
   assert.strictEqual(result, qb);
@@ -690,7 +711,7 @@ test('FilterWhereBuilder.average resolves manifest columns', async () => {
   type Data = { createdOn: string };
   type Instance = ModelInstance<Data, JsonObject>;
   const schema = {
-    created_on: typesLib.date(),
+    createdOn: typesLib.date(),
   } as unknown as ModelSchema<JsonObject, JsonObject>;
 
   const queries: Array<{ sql: string; params: unknown[] }> = [];
@@ -797,7 +818,7 @@ test('FilterWhereBuilder method chaining works correctly', () => {
 
   const result = builder
     .and({ id: 'active-record' })
-    .orderBy('createdOn', 'DESC')
+    .orderBy('name', 'DESC')
     .limit(10)
     .offset(5)
     .getJoin({ creator: true });
@@ -1117,12 +1138,13 @@ test('QueryBuilder.groupBy handles multiple fields', () => {
   assert.strictEqual(qb._groupBy[1], 'test_table.id');
 });
 
-test('QueryBuilder.groupBy preserves qualified field references', () => {
+test('QueryBuilder.groupBy accepts only model field names', () => {
   const { qb } = createQueryBuilderHarness<DefaultRecord, JsonObject, DefaultInstance, string>();
 
-  qb.groupBy('other_table.field');
-
-  assert.strictEqual(qb._groupBy[0], 'other_table.field');
+  for (const field of ['other_table.field', 'lower(name)', 'missing']) {
+    assert.throws(() => qb.groupBy(field), /groupBy\(\) requires a persisted model field/);
+  }
+  assert.deepStrictEqual(qb._groupBy, []);
 });
 
 test('QueryBuilder.aggregateGrouped requires groupBy first', async () => {
@@ -1155,6 +1177,10 @@ test('QueryBuilder.aggregateGrouped executes grouped COUNT query', async () => {
     string
   >({
     tableName: 'items',
+    schema: {
+      id: typesLib.string(),
+      category: typesLib.string(),
+    } as unknown as ModelSchema<JsonObject, JsonObject>,
     dalOverrides: {
       async query<TRecord extends JsonObject = JsonObject>(sql?: string, params: unknown[] = []) {
         calls.push({ sql, params });
@@ -1187,6 +1213,11 @@ test('QueryBuilder.aggregateGrouped supports AVG with field', async () => {
     string
   >({
     tableName: 'products',
+    schema: {
+      id: typesLib.string(),
+      category: typesLib.string(),
+      price: typesLib.number(),
+    } as unknown as ModelSchema<JsonObject, JsonObject>,
     dalOverrides: {
       async query<TRecord extends JsonObject = JsonObject>(sql?: string, params: unknown[] = []) {
         calls.push({ sql, params });
@@ -1235,6 +1266,10 @@ test('FilterWhereBuilder.aggregateGrouped applies revision filters', async () =>
   const calls: Array<{ sql?: string; params?: unknown[] }> = [];
   const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>({
     tableName: 'reviews',
+    schema: {
+      id: typesLib.string(),
+      thingID: typesLib.string(),
+    } as unknown as ModelSchema<JsonObject, JsonObject>,
     dalOverrides: {
       async query<TRecord extends JsonObject = JsonObject>(sql?: string, params: unknown[] = []) {
         calls.push({ sql, params });
@@ -1326,7 +1361,9 @@ test('FilterWhere ilike operator builds ILIKE predicate', () => {
   type Data = { id: string; slug: string };
   type Instance = ModelInstance<Data, JsonObject>;
 
-  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>();
+  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>({
+    schema: slugSchema(),
+  });
   const builder = new FilterWhereBuilder<Data, JsonObject, Instance, string>(qb, false);
   const ops = createOperators<Data>();
 
@@ -1346,7 +1383,9 @@ test('FilterWhere like operator builds LIKE predicate', () => {
   type Data = { id: string; slug: string };
   type Instance = ModelInstance<Data, JsonObject>;
 
-  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>();
+  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>({
+    schema: slugSchema(),
+  });
   const builder = new FilterWhereBuilder<Data, JsonObject, Instance, string>(qb, false);
   const ops = createOperators<Data>();
 
@@ -1366,7 +1405,9 @@ test('FilterWhere notLike operator builds NOT LIKE predicate', () => {
   type Data = { id: string; slug: string };
   type Instance = ModelInstance<Data, JsonObject>;
 
-  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>();
+  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>({
+    schema: slugSchema(),
+  });
   const builder = new FilterWhereBuilder<Data, JsonObject, Instance, string>(qb, false);
   const ops = createOperators<Data>();
 
@@ -1386,7 +1427,9 @@ test('FilterWhere notIlike operator builds NOT ILIKE predicate', () => {
   type Data = { id: string; slug: string };
   type Instance = ModelInstance<Data, JsonObject>;
 
-  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>();
+  const { qb } = createQueryBuilderHarness<Data, JsonObject, Instance, string>({
+    schema: slugSchema(),
+  });
   const builder = new FilterWhereBuilder<Data, JsonObject, Instance, string>(qb, false);
   const ops = createOperators<Data>();
 

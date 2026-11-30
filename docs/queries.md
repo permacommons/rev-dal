@@ -64,27 +64,33 @@ const specificRevision = await WikiPage.filterWhere({})
 
 ### Field names
 
-Builder methods take model field names, not database column names. In
-TypeScript, the manifest determines which names each method accepts:
+Builder methods take model field names, never database column names or SQL.
+Each name is checked against the manifest in TypeScript and again at runtime,
+where anything else throws a `TypeError` before a statement is built:
 
-- `orderBy()`, `distinctOn()`, `groupBy()` and `aggregateGrouped()`'s
-  `aggregateField` accept persisted schema fields, and revision fields such as
-  `_revDate` on revisioned models. `AVG` and `SUM` require a numeric field.
+- `filterWhere()`, `and()`, `or()`, `whereIn()`, `orderBy()`, `distinctOn()`,
+  `groupBy()`, `average()`, `aggregateGrouped()`'s `aggregateField`, counters,
+  and `chronologicalFeed()` accept persisted schema fields, and revision fields
+  such as `_revDate` on revisioned models. `AVG` and `SUM` require a numeric
+  field.
 - `orderBy()` and `distinctOn()` also accept `relation.field` paths on declared
-  to-one relations. `groupBy()` does not.
-- `whereRelated(relation, field, value)` accepts fields of the relation's
-  target. With the default `=` comparison, `value` has that field's type, and
-  `null` matches rows where the field is null.
-- `orderByRelation(relation, field)` accepts target fields of a to-one
-  relation. Junction columns of a through relation are not checked. For a
-  through relation declared with `cardinality: 'one'`, pass
-  `{ source: 'junction' }` to order by a junction column.
+  to-one relations. A dotted name always names a relation, even one named after
+  the root table. `groupBy()` does not accept paths.
+- `whereRelated(relation, field, value, operator?)` and
+  `orderByRelation(relation, field)` accept persisted fields of the relation's
+  target. With the default `=` comparison, `whereRelated()`'s value has that
+  field's type, and `null` matches rows where the field is null. The operator
+  must be one of `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`,
+  `ILIKE`, `NOT ILIKE`, `IS` or `IS NOT`; the value is always a bound
+  parameter.
+- A through relation's `orderByRelation()` orders by a junction column, which
+  the manifest does not describe. Name it like a field (`joinedOn` for
+  `joined_on`) or as the column; it must be a plain identifier. For a through
+  relation declared with `cardinality: 'one'`, pass `{ source: 'junction' }`.
 
-Relations declared with only `targetTable`, and models without manifest
-types, accept any string. At runtime these methods still resolve database column
-names and qualified `table.column` references, so JavaScript callers are
-unaffected. TypeScript callers should use the field name instead, such as
-`orderBy('createdAt')` for a `created_at` column.
+Unknown relations throw rather than being ignored. Queries that need a column
+outside the manifest, or an expression, belong in
+[SQL](#when-to-use-sql).
 
 ### Selecting fields without loading models
 
@@ -227,8 +233,7 @@ in `distinctOn()`. Use the same path in `orderBy()` or pass the relation and
 field separately to `orderByRelation()`. For a through relation,
 `orderByRelation()` defaults to the junction column. Pass
 `{ source: 'target' }` as the fourth argument to order by a modeled field on
-the to-one target. This also works when the relation name matches the root
-table name and `orderBy('table.field')` refers to the root. The left join gives
+the to-one target. The left join gives
 missing relations a null grouping key. You can add a `whereRelated()` filter
 on the same relation before or after grouping.
 For revision history across documents, see

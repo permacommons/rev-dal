@@ -77,6 +77,7 @@ export type {
   ExplainOptions,
   ExplainResult,
   ProjectedQuery,
+  RelatedComparison,
   SelectableData,
   SqlStatement,
 } from './lib/model-types.js';

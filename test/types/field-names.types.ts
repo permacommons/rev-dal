@@ -115,6 +115,9 @@ Comment.filterWhere({}).whereRelated('thread', 'replyCount', 3, '>');
 Comment.filterWhere({}).whereRelated('legacy', 'any_column', 1);
 // @ts-expect-error Database column names are not field names
 Comment.filterWhere({}).whereRelated('thread', 'attached_type', null);
+// @ts-expect-error Operators are limited to plain comparisons
+Comment.filterWhere({}).whereRelated('thread', 'replyCount', 3, '> 0 OR true OR 1 >');
+Comment.filterWhere({}).whereRelated('thread', 'category', 'n%', 'ILIKE');
 // @ts-expect-error The value must match the field's type
 Comment.filterWhere({}).whereRelated('thread', 'replyCount', 'three');
 // @ts-expect-error Required fields are never null

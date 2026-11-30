@@ -235,17 +235,21 @@ test('DISTINCT ON selects one projected row per joined group with deterministic 
       ('1', 'a', 'c', '2026-01-01'), ('2', 'a', 'c', '2026-01-02'),
       ('3', 'b', 'a', '2026-01-02'), ('4', 'c', 'b', '2026-01-01')`);
 
-    for (const field of ['threads.id', '"threads"."id"', `${threads.tableName}.id`]) {
-      assert.deepEqual(await threads.filterWhere({}).orderBy(field, 'DESC').select('id'), [
-        { id: 'c' },
-        { id: 'b' },
-        { id: 'a' },
-      ]);
-    }
     assert.deepEqual(
-      await threads.filterWhere({}).distinctOn('id').orderBy('"threads"."id"', 'DESC').select('id'),
+      await threads.filterWhere({}).distinctOn('id').orderBy('id', 'DESC').select('id'),
       [{ id: 'c' }, { id: 'b' }, { id: 'a' }]
     );
+    // A dotted name always names a relation, even one named after the root table.
+    assert.throws(
+      () => threads.filterWhere({}).orderBy('threads.id').select('id'),
+      /cannot be combined with getJoin/
+    );
+    for (const field of ['"threads"."id"', `${threads.tableName}.id`, 'thread_id', 'id DESC']) {
+      assert.throws(
+        () => threads.filterWhere({}).orderBy(field),
+        /orderBy\(\) requires a persisted (model field|field on a to-one relation)/
+      );
+    }
     assert.deepEqual(
       await comments
         .filterWhere({})
