@@ -477,7 +477,7 @@ class FilterWhereBuilder<
     return this;
   }
 
-  whereRelated(relation: TRelations, field: string, value: unknown, operator = '='): this {
+  whereRelated(relation: TRelations, field: string, value: unknown, operator: string = '='): this {
     (this._builder as QueryBuilder).whereRelated(relation as string, field, operator, value);
     return this;
   }
@@ -523,8 +523,8 @@ class FilterWhereBuilder<
     });
   }
 
-  groupBy(fields: string | string[]): this {
-    const fieldArray = Array.isArray(fields) ? fields : [fields];
+  groupBy(fields: string | readonly string[]): this {
+    const fieldArray: readonly string[] = typeof fields === 'string' ? [fields] : fields;
     const resolvedFields = fieldArray.map(field => {
       const dbField = this._builder._resolveFieldName(field);
       this._builder._assertResolvedField(dbField);

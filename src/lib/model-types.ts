@@ -353,7 +353,6 @@ export type RevisionDataRecord = JsonObject & RevisionFieldMap;
 export type SelectableData<TData, TInstance> = TData &
   (TInstance extends { newRevision: unknown } ? RevisionFieldMap : Record<never, never>);
 
-/** A terminal query returning plain, shallowly frozen rows rather than models. */
 /**
  * A statement as rev-dal sends it to PostgreSQL: the SQL text and its bound
  * parameter values. Returned by `toSQL()`.
@@ -380,6 +379,7 @@ export type ExplainResult<Format extends ExplainFormat> = Format extends 'json'
   ? JsonObject[]
   : string;
 
+/** A terminal query returning plain, shallowly frozen rows rather than models. */
 export interface ProjectedQuery<Row> extends PromiseLike<Readonly<Row>[]> {
   run(): Promise<Readonly<Row>[]>;
   first(): Promise<Readonly<Row> | null>;
@@ -446,11 +446,39 @@ export interface RelationOrderOptions {
   source?: 'target' | 'junction';
 }
 
-type DistinctOnField<Root, Related> =
-  | Extract<keyof Root, string>
+/** Field names of `Data`, or any string when `Data` is not typed. */
+type FieldName<Data> = Extract<keyof Data, string>;
+
+/**
+ * A root field, or a `relation.field` path on a declared to-one relation.
+ * Accepted by `distinctOn()` and `orderBy()`.
+ */
+type FieldPath<Root, Related> =
+  | FieldName<Root>
   | {
-      [Name in Extract<keyof Related, string>]: `${Name}.${Extract<keyof Related[Name], string>}`;
-    }[Extract<keyof Related, string>];
+      [Name in FieldName<Related>]: `${Name}.${FieldName<Related[Name]>}`;
+    }[FieldName<Related>];
+
+/** Fields of the named relation's target, or any string when the target is not typed. */
+type RelatedField<Related, Name> = Name extends keyof Related ? FieldName<Related[Name]> : string;
+
+/** The value type of a related field, for equality comparisons. */
+type RelatedValue<Related, Name, Field> = Name extends keyof Related
+  ? Field extends keyof Related[Name]
+    ? Exclude<Related[Name][Field], undefined>
+    : unknown
+  : unknown;
+
+export type AggregateFunction = 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX';
+
+/** `AVG` and `SUM` take numeric fields; `COUNT`, `MIN` and `MAX` take any field. */
+type AggregateField<Data, Func> = string extends keyof Data
+  ? string
+  : Func extends 'AVG' | 'SUM'
+    ? Extract<NumericKeys<Data>, string>
+    : FieldName<Data>;
+
+type GroupByFields<Data> = FieldName<Data> | readonly FieldName<Data>[];
 
 export interface ModelQueryBuilder<
   TData extends JsonObject,
@@ -470,18 +498,24 @@ export interface ModelQueryBuilder<
     joinSpec: FilterWhereJoinSpec<TRelations>
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   distinctOn(
-    first: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>,
-    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>[]
+    first: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
+    ...rest: FieldPath<SelectableData<TData, TInstance>, TRelationData>[]
   ): this;
   orderBy(
-    field: string,
+    field: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
     direction?: 'ASC' | 'DESC'
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
+  orderByRelation<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<TRelationData, Name>,
+    direction?: 'ASC' | 'DESC',
+    options?: RelationOrderOptions
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   orderByRelation(
     relation: TRelations,
     field: string,
-    direction?: 'ASC' | 'DESC',
-    options?: RelationOrderOptions
+    direction: 'ASC' | 'DESC' | undefined,
+    options: RelationOrderOptions & { source: 'junction' }
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   between(
@@ -494,15 +528,15 @@ export interface ModelQueryBuilder<
     value: unknown
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   groupBy(
-    fields: string | string[]
+    fields: GroupByFields<SelectableData<TData, TInstance>>
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   delete(options?: DeleteOptions): Promise<number>;
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
   count(): Promise<number>;
   average(field: string): Promise<number | null>;
-  aggregateGrouped(
-    func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
-    options?: { aggregateField?: string }
+  aggregateGrouped<Func extends AggregateFunction>(
+    func: Func,
+    options?: { aggregateField?: AggregateField<SelectableData<TData, TInstance>, Func> }
   ): Promise<Map<string, number>>;
   [key: string]: unknown;
 }
@@ -754,16 +788,38 @@ export interface FilterWhereQueryBuilder<
     THasRevisions
   >;
   distinctOn(
-    first: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>,
-    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>[]
+    first: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
+    ...rest: FieldPath<SelectableData<TData, TInstance>, TRelationData>[]
   ): this;
   revisionPerDocument(
     this: [THasRevisions] extends [false] ? never : this,
     options?: RevisionPerDocumentOptions
   ): this;
+  /**
+   * Order by a root field, or by a `relation.field` path on a declared to-one
+   * relation.
+   */
   orderBy(
-    field: Extract<keyof TData, string> | string,
+    field: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
     direction?: 'ASC' | 'DESC'
+  ): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance,
+    TRelations,
+    TRelationData,
+    TBatchData,
+    THasRevisions
+  >;
+  /**
+   * Order by a field of a relation's target. Fields are typed for declared
+   * to-one relations. Junction columns of a through relation are not typed.
+   */
+  orderByRelation<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<TRelationData, Name>,
+    direction?: 'ASC' | 'DESC',
+    options?: RelationOrderOptions
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -776,8 +832,8 @@ export interface FilterWhereQueryBuilder<
   orderByRelation(
     relation: TRelations,
     field: string,
-    direction?: 'ASC' | 'DESC',
-    options?: RelationOrderOptions
+    direction: 'ASC' | 'DESC' | undefined,
+    options: RelationOrderOptions & { source: 'junction' }
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -840,11 +896,28 @@ export interface FilterWhereQueryBuilder<
     TBatchData,
     THasRevisions
   >;
-  whereRelated(
-    relation: TRelations,
-    field: string,
+  /**
+   * Filter on a field of a relation's target. With the default `=`
+   * comparison, the value is typed from that field; `null` matches `IS NULL`.
+   */
+  whereRelated<Name extends TRelations, Field extends RelatedField<TBatchData, Name>>(
+    relation: Name,
+    field: Field,
+    value: RelatedValue<TBatchData, Name, Field>
+  ): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance,
+    TRelations,
+    TRelationData,
+    TBatchData,
+    THasRevisions
+  >;
+  whereRelated<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<TBatchData, Name>,
     value: unknown,
-    operator?: string
+    operator: string
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -883,7 +956,7 @@ export interface FilterWhereQueryBuilder<
     THasRevisions
   >;
   groupBy(
-    fields: string | string[]
+    fields: GroupByFields<SelectableData<TData, TInstance>>
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -916,9 +989,9 @@ export interface FilterWhereQueryBuilder<
   forUpdate(options?: RowLockOptions): this;
   count(): Promise<number>;
   average(field: Extract<keyof TData, string>): Promise<number | null>;
-  aggregateGrouped(
-    func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
-    options?: { aggregateField?: string }
+  aggregateGrouped<Func extends AggregateFunction>(
+    func: Func,
+    options?: { aggregateField?: AggregateField<SelectableData<TData, TInstance>, Func> }
   ): Promise<Map<string, number>>;
   update<const Fields extends readonly Extract<keyof TData, string>[] = readonly []>(
     data: Partial<TData>,
@@ -981,7 +1054,7 @@ export interface ModelConstructor<
   delete(id: string, options?: DeleteOptions): Promise<boolean>;
 
   orderBy(
-    field: string,
+    field: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
     direction?: 'ASC' | 'DESC'
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;

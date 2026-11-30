@@ -23,7 +23,7 @@ Example:
 const { containsAll, neq } = Thing.ops;
 const things = await Thing.filterWhere({ urls: containsAll(targetUrls) })
   .and({ createdBy: neq(blockedUserId) })
-  .orderBy('created_on', 'DESC')
+  .orderBy('createdOn', 'DESC')
   .limit(25)
   .run();
 
@@ -61,6 +61,30 @@ const specificRevision = await WikiPage.filterWhere({})
   .getRevisionByRevId(revId, page.id)
   .first();
 ```
+
+### Field names
+
+Builder methods take model field names, not database column names. In
+TypeScript, the manifest determines which names each method accepts:
+
+- `orderBy()`, `distinctOn()`, `groupBy()` and `aggregateGrouped()`'s
+  `aggregateField` accept persisted schema fields, and revision fields such as
+  `_revDate` on revisioned models. `AVG` and `SUM` require a numeric field.
+- `orderBy()` and `distinctOn()` also accept `relation.field` paths on declared
+  to-one relations. `groupBy()` does not.
+- `whereRelated(relation, field, value)` accepts fields of the relation's
+  target. With the default `=` comparison, `value` has that field's type, and
+  `null` matches rows where the field is null.
+- `orderByRelation(relation, field)` accepts target fields of a to-one
+  relation. Junction columns of a through relation are not checked. For a
+  through relation declared with `cardinality: 'one'`, pass
+  `{ source: 'junction' }` to order by a junction column.
+
+Relations declared with only `targetTable`, and models without manifest
+types, accept any string. At runtime these methods still resolve database column
+names and qualified `table.column` references, so JavaScript callers are
+unaffected. TypeScript callers should use the field name instead, such as
+`orderBy('createdAt')` for a `created_at` column.
 
 ### Selecting fields without loading models
 
