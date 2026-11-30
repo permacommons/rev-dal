@@ -2,4 +2,4 @@
 - [x] Provide current-revision queries: revision-enabled `filterWhere()` excludes stale and deleted revisions by default.
 - [ ] Consider a lightweight UserRole model helper to replace raw SQL role lookups/inserts/deletes in consuming apps.
 - [x] Expose a `count()` helper on FilterWhereBuilder for common COUNT(*) queries.
-- [ ] Review JSONB/search helpers (ILIKE/JSONB array queries) to decide whether DAL should add primitives or leave as raw SQL.
+- [x] Review JSONB/search helpers (ILIKE/JSONB array queries) to decide whether DAL should add primitives or leave as raw SQL. Decided in 0.4.0: `like`/`ilike` and JSON containment operators exist; fixed JSON keys are expression fields, and queries needing a key or value chosen at query time use `dal.sql`.
