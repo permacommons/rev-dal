@@ -62,7 +62,9 @@ revision with the stored row from before the edit.
 The source, declaration build, and type tests enable `strictNullChecks` and
 `noImplicitThis`.
 
-Type-level checks live under `test/types/` and are compiled with a dedicated config:
+Type-level checks live under `test/types/`. A few live under
+`test/types-nonstrict/`, compiled without `strict` or `strictNullChecks`, as
+some consuming applications are. `test:types` compiles both:
 
 ```bash
 npm run test:types

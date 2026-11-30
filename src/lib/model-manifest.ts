@@ -172,24 +172,29 @@ type TargetFieldName<Target> = [PersistedModelData<Target>] extends [never]
   ? string
   : Extract<keyof PersistedModelData<Target>, string>;
 
-type RelationKeyError<Manifest extends ModelManifest, Relation> = Relation extends {
-  name: infer Name extends string;
-  target: () => infer Target;
-}
-  ? Relation extends { through: object } | { targetTable: string }
-    ? never
-    :
-        | (Relation extends { sourceKey: infer Key extends string }
-            ? Key extends SourceKeyName<Manifest>
-              ? never
-              : `Relation '${Name}': sourceKey '${Key}' is not a field of this model`
-            : never)
-        | (Relation extends { targetKey: infer Key extends string }
-            ? Key extends TargetFieldName<Target>
-              ? never
-              : `Relation '${Name}': targetKey '${Key}' is not a field of its target`
-            : never)
-  : never;
+type RelationKeyError<Manifest extends ModelManifest, Relation> = [Relation] extends [
+  undefined | null,
+]
+  ? // Without strictNullChecks, an empty `relations: []` has undefined elements.
+    never
+  : Relation extends {
+        name: infer Name extends string;
+        target: () => infer Target;
+      }
+    ? Relation extends { through: object } | { targetTable: string }
+      ? never
+      :
+          | (Relation extends { sourceKey: infer Key extends string }
+              ? Key extends SourceKeyName<Manifest>
+                ? never
+                : `Relation '${Name}': sourceKey '${Key}' is not a field of this model`
+              : never)
+          | (Relation extends { targetKey: infer Key extends string }
+              ? Key extends TargetFieldName<Target>
+                ? never
+                : `Relation '${Name}': targetKey '${Key}' is not a field of its target`
+              : never)
+    : never;
 
 /**
  * Checks that relations with a typed `target()` name existing fields in
