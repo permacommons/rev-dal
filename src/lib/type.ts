@@ -150,12 +150,17 @@ export class Type<TBase, TRequired extends boolean = false> {
  */
 /**
  * The value type of `enum(values)`: the union of the values when they are a
- * literal tuple (`as const`), otherwise the current value type.
+ * literal tuple (`as const`), otherwise the current value type. Arrays whose
+ * elements happen to have literal types do not narrow the field.
  */
 type EnumValue<
   Values extends readonly string[],
   Current extends string,
-> = string extends Values[number] ? Current : Values[number];
+> = number extends Values['length']
+  ? Current
+  : string extends Values[number]
+    ? Current
+    : Values[number];
 
 export class StringType<
   TRequired extends boolean = false,

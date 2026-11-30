@@ -9,6 +9,7 @@ import type { Equal, Expect } from './type-helpers.js';
 const statuses = ['pending', 'processing', 'processed', 'failed'] as const;
 type Status = (typeof statuses)[number];
 declare const licenses: string[];
+declare const literalLicenses: ('cc-0' | 'cc-by')[];
 
 const Job = referenceModel({
   tableName: 'jobs',
@@ -23,6 +24,7 @@ const Job = referenceModel({
       .default('low'),
     theme: types.string().enum(['light', 'dark', 'system']),
     license: types.string().enum(licenses),
+    literalLicense: types.string().enum(literalLicenses),
     kind: types.string().enum('only'),
     note: types.string(),
   },
@@ -34,6 +36,7 @@ type _priority = Expect<Equal<typeof job.priority, 'low' | 'high'>>;
 // Without `as const`, and in the single-value form, the field stays a string.
 type _theme = Expect<Equal<typeof job.theme, string | null | undefined>>;
 type _license = Expect<Equal<typeof job.license, string | null | undefined>>;
+type _literalLicense = Expect<Equal<typeof job.literalLicense, string | null | undefined>>;
 type _kind = Expect<Equal<typeof job.kind, string | null | undefined>>;
 // @ts-expect-error Instances accept only listed values
 job.status = 'proccessing';
