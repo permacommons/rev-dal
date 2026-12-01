@@ -80,7 +80,10 @@ function initializeFromManifest<Manifest extends ModelManifest>(
 
         if (rest.targetTable != null || typeof target !== 'function') return rest;
 
-        const targetModel = (target as () => unknown)() as { tableName?: unknown } | null | undefined;
+        const targetModel = (target as () => unknown)() as
+          | { tableName?: unknown }
+          | null
+          | undefined;
         const targetTable = getModelHandleTableName(targetModel) ?? targetModel?.tableName;
         if (typeof targetTable !== 'string' || !targetTable) {
           throw new TypeError(
