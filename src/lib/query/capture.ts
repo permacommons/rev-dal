@@ -1,4 +1,3 @@
-import { cloneRowValue } from '../clone.js';
 import { DALError } from '../errors.js';
 import type { SqlStatement } from '../model-types.js';
 import type { QueryExecutor } from '../transaction.js';
@@ -40,7 +39,9 @@ export function captureStatement(
   transaction: QueryExecutor | null | undefined
 ): never {
   if (!capture.statement) {
-    capture.statement = Object.freeze({ text, params: cloneRowValue(params ?? []) });
+    // Keep the bound values themselves: the driver serializes them, and a
+    // copy can lose state it needs, such as a toPostgres() method's fields.
+    capture.statement = Object.freeze({ text, params: Object.freeze([...(params ?? [])]) });
     capture.transaction = transaction ?? null;
   }
   throw new CapturedStatement(capture.statement);

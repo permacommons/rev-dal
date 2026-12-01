@@ -489,9 +489,12 @@ export type JoinedRelations<
       ? never
       : Name
     : never]: Name extends keyof TBatchData
-    ? Name extends keyof TRelationData
-      ? JoinedValue<TBatchData[Name], Spec[Name]> | null
-      : JoinedValue<TBatchData[Name], Spec[Name]>[]
+    ?
+        | (Name extends keyof TRelationData
+            ? JoinedValue<TBatchData[Name], Spec[Name]> | null
+            : JoinedValue<TBatchData[Name], Spec[Name]>[])
+        // A non-literal boolean may skip the join, leaving the property unset.
+        | ([Extract<Spec[Name], false>] extends [never] ? never : undefined)
     : never;
 };
 
@@ -575,11 +578,16 @@ export type RelatedComparison =
 
 export type AggregateFunction = 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX';
 
+/** Numeric field names of `Data`, or any string when `Data` is not typed. */
+export type NumericFieldName<Data> = string extends keyof Data
+  ? string
+  : Extract<NumericKeys<Data>, string>;
+
 /** `AVG` and `SUM` take numeric fields; `COUNT`, `MIN` and `MAX` take any field. */
 type AggregateField<Data, Func> = string extends keyof Data
   ? string
   : Func extends 'AVG' | 'SUM'
-    ? Extract<NumericKeys<Data>, string>
+    ? NumericFieldName<Data>
     : FieldName<Data>;
 
 type GroupByFields<Data> = FieldName<Data> | readonly FieldName<Data>[];
@@ -1121,9 +1129,7 @@ export interface FilterWhereQueryBuilder<
   withTransaction(transaction: PoolClient): this;
   forUpdate(options?: RowLockOptions): this;
   count(): Promise<number>;
-  average(
-    field: Extract<NumericKeys<FilterableData<TData, TInstance>>, string>
-  ): Promise<number | null>;
+  average(field: NumericFieldName<FilterableData<TData, TInstance>>): Promise<number | null>;
   aggregateGrouped<Func extends AggregateFunction>(
     func: Func,
     options?: { aggregateField?: AggregateField<SelectableData<TData, TInstance>, Func> }

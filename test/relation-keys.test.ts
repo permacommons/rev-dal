@@ -37,6 +37,31 @@ const commentManifest = {
   camelToSnake: { threadId: 'thread_id' },
 } as const satisfies ModelManifest;
 
+// The target maps its id field to another column, and the relation omits targetKey.
+const ownerManifest = {
+  tableName: 'rk_owners',
+  hasRevisions: false as const,
+  schema: { id: types.string(), name: types.string() },
+  camelToSnake: { id: 'owner_pk' },
+} as const satisfies ModelManifest;
+
+const petManifest = {
+  tableName: 'rk_pets',
+  hasRevisions: false as const,
+  schema: { id: types.string(), ownerId: types.string() },
+  camelToSnake: { ownerId: 'owner_id' },
+  relations: [
+    {
+      name: 'owner',
+      target: () => referenceModel(ownerManifest),
+      sourceKey: 'ownerId',
+      cardinality: 'one',
+    },
+  ],
+} as const satisfies ModelManifest;
+
+defineModel(ownerManifest);
+defineModel(petManifest);
 defineModel(threadManifest);
 defineModel(commentManifest);
 
@@ -50,6 +75,10 @@ before(async () => {
   await dal.query(`CREATE SCHEMA ${schemaName}`);
   await dal.query(`
     CREATE TABLE ${schemaName}.rk_threads (id TEXT PRIMARY KEY, title TEXT);
+    CREATE TABLE ${schemaName}.rk_owners (owner_pk TEXT PRIMARY KEY, name TEXT);
+    CREATE TABLE ${schemaName}.rk_pets (id TEXT PRIMARY KEY, owner_id TEXT);
+    INSERT INTO ${schemaName}.rk_owners VALUES ('o1', 'Olu');
+    INSERT INTO ${schemaName}.rk_pets VALUES ('p1', 'o1');
     CREATE TABLE ${schemaName}.rk_comments (id TEXT PRIMARY KEY, thread_id TEXT, body TEXT);
     INSERT INTO ${schemaName}.rk_threads VALUES ('t1', 'first'), ('t2', 'second');
     INSERT INTO ${schemaName}.rk_comments VALUES ('c1', 't1', 'hello'), ('c2', 't1', 'again');
@@ -82,4 +111,9 @@ test('a target key naming a mapped field joins on its column', async () => {
     withHello.map(thread => thread.id),
     ['t1']
   );
+});
+
+test('an omitted target key is the target id field, resolved through its mapping', async () => {
+  const [pet] = await dal.getModel(petManifest).filterWhere({}).getJoin({ owner: {} });
+  assert.equal((pet as unknown as { owner: { name: string } }).owner.name, 'Olu');
 });

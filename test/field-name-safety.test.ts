@@ -64,6 +64,14 @@ const postManifest = {
   ],
 } as const satisfies ModelManifest;
 
+// The table has an id column, but the manifest does not declare it.
+const noteManifest = {
+  tableName: 'fn_notes',
+  hasRevisions: false as const,
+  schema: { body: types.string() },
+} as const satisfies ModelManifest;
+
+defineModel(noteManifest);
 defineModel(authorManifest);
 defineModel(tagManifest);
 defineModel(postManifest);
@@ -80,6 +88,8 @@ before(async () => {
   await dal.query(`
     CREATE TABLE ${schemaName}.fn_authors (id TEXT PRIMARY KEY, display_name TEXT, karma INTEGER);
     CREATE TABLE ${schemaName}.fn_tags (id TEXT PRIMARY KEY, label TEXT);
+    CREATE TABLE ${schemaName}.fn_notes (id TEXT PRIMARY KEY, body TEXT);
+    INSERT INTO ${schemaName}.fn_notes VALUES ('n1', 'hello');
     CREATE TABLE ${schemaName}.fn_posts (
       id TEXT PRIMARY KEY, author_id TEXT, score INTEGER, urls TEXT[], created_at TIMESTAMPTZ
     );
@@ -234,4 +244,19 @@ test('relations without a registered model filter by plain column names', async 
     () => Posts().filterWhere({}).whereRelated('legacy', injected, 1),
     /requires a column name/
   );
+});
+
+test('get() and getAll() look up ids the manifest does not declare', async () => {
+  const Notes = dal.getModel(noteManifest);
+  assert.equal((await Notes.get('n1')).body, 'hello');
+  assert.equal((await Notes.getAll('n1')).length, 1);
+});
+
+test('aggregates keep the joins that relation filters add', async () => {
+  const filtered = () => Posts().filterWhere({}).whereRelated('author', 'karma', 3, '>');
+  assert.equal(await filtered().average('score'), 3);
+  const grouped = await filtered()
+    .groupBy('authorId')
+    .aggregateGrouped('SUM', { aggregateField: 'score' });
+  assert.deepEqual(Object.fromEntries(grouped), { ann: 3 });
 });

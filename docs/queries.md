@@ -88,6 +88,8 @@ where anything else throws a `TypeError` before a statement is built:
   the manifest does not describe. Name it like a field (`joinedOn` for
   `joined_on`) or as the column; it must be a plain identifier. For a through
   relation declared with `cardinality: 'one'`, pass `{ source: 'junction' }`.
+- `id` is accepted even when the manifest does not declare it, since rev-dal
+  treats it as the primary key.
 - A relation to a table without a registered model has no schema to check.
   `whereRelated()` and `orderByRelation()` accept a plain column name for it,
   converted from camelCase like junction columns.
@@ -466,6 +468,11 @@ things.forEach(thing => {
 
 Supports `COUNT`, `AVG`, `SUM`, `MIN`, `MAX`. Returns `Map<string, number>` keyed by the first `groupBy` field. For aggregates other than COUNT, specify `aggregateField` option.
 
+Relation filters such as `whereRelated()` join their relation into the
+aggregate query. A join to a to-many relation would repeat rows and skew the
+results, so `average()` and `aggregateGrouped()` reject it; filter such
+relations with `whereExists()` instead.
+
 Grouping keys and aggregated values are returned to the caller, so a sensitive
 field or expression used as either requires `includeSensitive()`, as for
 `select()`. The same applies to `average()`. Filtering and ordering by
@@ -539,6 +546,8 @@ the query's transaction when it has one, otherwise within a new transaction.
 Rolling back undoes the rows written and releases the locks taken, but not
 effects outside the transaction, such as sequence values the statement
 consumed. Analyzed writes on the same transaction client run one at a time.
+Do not send other statements on that client while one runs: the rollback
+would undo them too.
 Analyzing a read executes it normally.
 
 ## Batch Loading Relations
@@ -568,7 +577,9 @@ page.rows[0].actor; // Readonly<{ id: string; displayName: string }> | null
 The relation is then a plain read-only row of the listed fields and the target
 field the relation joins on, not a model instance. Fields must be persisted or
 expression fields and not sensitive, and the field the relation joins on must
-not be sensitive either. The list is read when `getJoin()` is called. `fields` composes with an `_apply` callback's filters, ordering
+not be sensitive either. The list is read when `getJoin()` is called. A query
+loads each relation in one shape, so a later `getJoin()` cannot switch a
+relation between instances and `fields`. `fields` composes with an `_apply` callback's filters, ordering
 and limit, but not with `without()`. Revision guards on the target still
 apply, and feed cursors and pagination are unaffected.
 

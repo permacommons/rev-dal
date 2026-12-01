@@ -302,6 +302,8 @@ class QueryBuilder<
   _groupBy: string[];
   /** Field names passed to groupBy(), checked for sensitivity by aggregates. */
   _groupByFields: string[];
+  /** How each relation named in getJoin() is loaded. */
+  _joinShapes: Record<string, 'instances' | 'fields'> = Object.create(null);
   _joinSpecs?: Array<Record<string, unknown>>;
   _simpleJoins?: Record<string, RelationJoinInfo>;
   _joinedTargets?: Record<string, JoinedTarget>;
@@ -468,6 +470,11 @@ class QueryBuilder<
   _fieldColumn(field: unknown, operation: string): string {
     if (typeof field !== 'string') {
       throw new TypeError(`${operation}() requires a model field name.`);
+    }
+    // rev-dal treats `id` as the primary key, so lookups by id work even when
+    // the manifest does not declare it.
+    if (field === 'id' && !Object.hasOwn(this.modelClass.schema, 'id')) {
+      return String(this._resolveFieldName('id'));
     }
     return this._persistedField(field, operation).column;
   }
@@ -931,6 +938,23 @@ class QueryBuilder<
     }
     this._joinSpecs.push(joinSpec);
 
+    // A relation loads either model instances or projected rows; the result
+    // type cannot describe one replaced by the other, so reject a change.
+    for (const [relationName, relationSpec] of Object.entries(joinSpec)) {
+      if (relationSpec === false || relationSpec == null) continue;
+      const shape =
+        typeof relationSpec === 'object' && (relationSpec as JsonObject).fields !== undefined
+          ? 'fields'
+          : 'instances';
+      const previous = this._joinShapes[relationName];
+      if (previous && previous !== shape) {
+        throw new TypeError(
+          `Relation '${relationName}' is already joined as ${previous === 'fields' ? 'projected rows' : 'model instances'}.`
+        );
+      }
+      this._joinShapes[relationName] = shape;
+    }
+
     // Process joins and add to query
     for (const [relationName, relationSpec] of Object.entries(joinSpec)) {
       this._processJoin(relationName, relationSpec);
@@ -1022,6 +1046,7 @@ class QueryBuilder<
     fork._includeSensitive = [...this._includeSensitive];
     fork._groupBy = [...this._groupBy];
     fork._groupByFields = [...this._groupByFields];
+    fork._joinShapes = Object.assign(Object.create(null), this._joinShapes);
     if (this._joinSpecs) fork._joinSpecs = [...this._joinSpecs];
     if (this._simpleJoins) fork._simpleJoins = { ...this._simpleJoins };
     if (this._joinedTargets) fork._joinedTargets = { ...this._joinedTargets };
@@ -1795,6 +1820,24 @@ class QueryBuilder<
   }
 
   /**
+   * The joins relation filters added, for an aggregate's FROM clause. A to-many
+   * join repeats root rows, which would skew every aggregate but a count of
+   * groups, so aggregates reject it.
+   */
+  _aggregateJoins(aggregate: string): string {
+    if (!this._joins.length) return '';
+    const toMany = Object.entries(this._simpleJoins ?? {}).find(
+      ([, join]) => join.cardinality !== 'one'
+    );
+    if (toMany) {
+      throw new TypeError(
+        `${aggregate.split('(')[0]}() cannot aggregate across the to-many relation '${toMany[0]}', which repeats rows; filter it with whereExists() instead.`
+      );
+    }
+    return ` ${this._joins.join(' ')}`;
+  }
+
+  /**
    * Build an aggregate query (`AVG`, `COUNT`, etc.) for the current predicates.
    *
    * @param func - Aggregate function keyword.
@@ -1802,7 +1845,7 @@ class QueryBuilder<
    * @returns SQL fragment plus bound params.
    */
   _buildAggregateQuery(func: string, column: string) {
-    let query = `SELECT ${func}(${column}) as value FROM ${this.tableName}`;
+    let query = `SELECT ${func}(${column}) as value FROM ${this.tableName}${this._aggregateJoins(func)}`;
 
     const where = this._buildWhereClause({ qualifyColumns: true });
     if (where.sql) {
@@ -1826,7 +1869,7 @@ class QueryBuilder<
 
     // Use the first GROUP BY field as the group key in the result
     const groupByField = this._groupBy[0];
-    let query = `SELECT ${groupByField} as group_key, ${aggregateExpr} as aggregate_value FROM ${this.tableName}`;
+    let query = `SELECT ${groupByField} as group_key, ${aggregateExpr} as aggregate_value FROM ${this.tableName}${this._aggregateJoins(aggregateExpr)}`;
 
     const where = this._buildWhereClause({ qualifyColumns: true });
     if (where.sql) {

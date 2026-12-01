@@ -218,7 +218,8 @@ registered. When supplied, `targetTable` provides the table name directly.
 
 `sourceKey` names a field of this model, or a key of its `camelToSnake`
 mapping, and resolves to that field's column. With a `target()`, `targetKey`
-names a field of the target model and resolves through the target's mapping;
+names a field of the target model, `id` when omitted, and resolves through the
+target's mapping;
 `defineModel()` and `referenceModel()` reject unknown keys at compile time.
 Relations given only `targetTable`, or a `through` junction, are not checked,
 and their `targetKey` is the target's column name.

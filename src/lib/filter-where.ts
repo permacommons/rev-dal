@@ -31,6 +31,7 @@ import type {
   JsonObject,
   ModelConstructor,
   ModelInstance,
+  NumericFieldName,
   NumericKeys,
   ProjectedQuery,
   RelatedComparison,
@@ -536,9 +537,7 @@ class FilterWhereBuilder<
     });
   }
 
-  average(
-    field: Extract<NumericKeys<FilterableData<TData, TInstance>>, string>
-  ): Promise<number | null> {
+  average(field: NumericFieldName<FilterableData<TData, TInstance>>): Promise<number | null> {
     return this._call('average', async () => {
       this._ensureRevisionFilters();
       return this._builder.average(field);

@@ -472,3 +472,20 @@ test('overlapping analyzed explains on one transaction each roll back their own 
     assert.equal(await pending(), before, 'neither analyzed delete survives');
   });
 });
+
+test('captured parameters keep values the driver serializes', async () => {
+  class Status {
+    #value: string;
+    constructor(value: string) {
+      this.#value = value;
+    }
+    toPostgres() {
+      return this.#value;
+    }
+  }
+  const query = Jobs().filterWhere({ status: new Status('pending') as never });
+  const { text, params } = await query.toSQL();
+  const direct = await dal.query(text, [...params]);
+  assert.equal(direct.rows.length, (await query.run()).length);
+  await query.explain();
+});

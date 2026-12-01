@@ -1,4 +1,4 @@
-import { columnReference } from './sql-identifiers.js';
+import { columnReference, effectivePostgresIdentifier } from './sql-identifiers.js';
 
 const columnMarker = Symbol('rev-dal.expressionColumn');
 const sqlMarker = Symbol('rev-dal.expressionSql');
@@ -186,7 +186,9 @@ const AGGREGATE_ALIAS = /^_rev_dal_agg(\d+)$/;
  * shadows the outer alias.
  */
 function aggregateAlias(table: string): string {
-  const level = AGGREGATE_ALIAS.exec(table);
+  // Compare the name PostgreSQL resolves, so `_REV_DAL_AGG1` and
+  // `"_rev_dal_agg1"` count as the same alias.
+  const level = AGGREGATE_ALIAS.exec(effectivePostgresIdentifier(table));
   return `_rev_dal_agg${level ? Number(level[1]) + 1 : 1}`;
 }
 

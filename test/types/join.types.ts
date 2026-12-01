@@ -92,3 +92,10 @@ const legacy = Notice.filterWhere({}).getJoin({ legacy: true }).run();
 type _legacy = Expect<
   Equal<Awaited<typeof legacy>[number]['legacy'], (typeof inline)[number]['legacy']>
 >;
+
+// A relation joined by a non-literal switch may be absent.
+declare const includeActor: boolean;
+const maybe = Notice.filterWhere({}).getJoin({ actor: includeActor }).run();
+type _maybe = Expect<
+  Equal<Awaited<typeof maybe>[number]['actor'], ActorInstance | null | undefined>
+>;

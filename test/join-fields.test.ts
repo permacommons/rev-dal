@@ -231,3 +231,14 @@ test('fields are fixed when getJoin() is called and never return a sensitive key
     /joins on the sensitive field/
   );
 });
+
+test('a relation cannot be loaded both as instances and as projected rows', () => {
+  assert.throws(
+    () =>
+      Notices()
+        .filterWhere({})
+        .getJoin({ actor: true })
+        .getJoin({ actor: { fields: ['displayName'] } }),
+    /already joined/
+  );
+});

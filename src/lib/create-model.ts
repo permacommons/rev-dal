@@ -101,9 +101,8 @@ function initializeFromManifest<Manifest extends ModelManifest>(
         // targetKey names a field of the target; resolve it to its column.
         const targetColumns =
           getModelHandleColumns(targetModel) ?? getManifest(targetTable)?.camelToSnake;
-        const targetColumn =
-          rest.targetColumn ??
-          (rest.targetKey !== undefined ? targetColumns?.[rest.targetKey] : undefined);
+        // An omitted targetKey is the target's id field, which may be mapped too.
+        const targetColumn = rest.targetColumn ?? targetColumns?.[rest.targetKey ?? 'id'];
         const resolved = targetColumn === undefined ? rest : { ...rest, targetColumn };
         return hasRevisions === undefined
           ? { ...resolved, targetTable }
