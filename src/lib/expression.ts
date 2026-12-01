@@ -178,8 +178,17 @@ export function compileExpression(
   });
 }
 
-const AGGREGATE_ALIAS = '_rev_dal_agg';
-const AGGREGATE_JUNCTION_ALIAS = '_rev_dal_agg_j';
+const AGGREGATE_ALIAS = /^_rev_dal_agg(\d+)$/;
+
+/**
+ * The alias for an aggregate's subquery: one level deeper than the table it
+ * correlates with, so an aggregate over another aggregate's value never
+ * shadows the outer alias.
+ */
+function aggregateAlias(table: string): string {
+  const level = AGGREGATE_ALIAS.exec(table);
+  return `_rev_dal_agg${level ? Number(level[1]) + 1 : 1}`;
+}
 
 /**
  * Prepare a relation aggregate. The relation and its target are resolved when
@@ -206,7 +215,7 @@ export function compileRelationAggregate(
         `Expression field '${name}' requires a to-many relation; '${declaration.relation}' is to-one.`
       );
     }
-    let value = '*';
+    let value: (alias: string) => string = () => '*';
     let isSensitive = false;
     if (declaration.field !== undefined) {
       const { target } = info;
@@ -223,34 +232,39 @@ export function compileRelationAggregate(
           `Expression field '${name}' aggregates '${declaration.relation}.${field}', which is not a persisted or expression field.`
         );
       }
-      value = expression
-        ? expression.render(AGGREGATE_ALIAS)
-        : columnReference(target._getDbFieldName(field), 'configured-identifier', AGGREGATE_ALIAS);
+      const column = expression ? undefined : target._getDbFieldName(field);
+      value = alias =>
+        expression
+          ? expression.render(alias)
+          : columnReference(column!, 'configured-identifier', alias);
       isSensitive = expression ? expression.isSensitive : Boolean(definition?.isSensitive);
     }
-    const aggregate =
+    const aggregate = (alias: string) =>
       declaration.fn === 'COUNT'
         ? 'COUNT(*)::int'
         : declaration.fn === 'SUM' || declaration.fn === 'AVG'
-          ? `${declaration.fn}(${value})::float8`
-          : `${declaration.fn}(${value})`;
-    const guards = info.hasRevisions
-      ? [`${AGGREGATE_ALIAS}._old_rev_of IS NULL`, `${AGGREGATE_ALIAS}._rev_deleted IS NOT TRUE`]
-      : [];
+          ? `${declaration.fn}(${value(alias)})::float8`
+          : `${declaration.fn}(${value(alias)})`;
     const through = info.joinTable && info.joinTableSourceColumn && info.joinTableTargetColumn;
-    const from = through
-      ? `${info.table} ${AGGREGATE_ALIAS} JOIN ${info.joinTable} ${AGGREGATE_JUNCTION_ALIAS} ON ${AGGREGATE_JUNCTION_ALIAS}.${info.joinTableTargetColumn} = ${AGGREGATE_ALIAS}.${info.targetColumn}`
-      : `${info.table} ${AGGREGATE_ALIAS}`;
-    const correlated = through
-      ? `${AGGREGATE_JUNCTION_ALIAS}.${info.joinTableSourceColumn}`
-      : `${AGGREGATE_ALIAS}.${info.targetColumn}`;
     prepared = {
       isSensitive,
-      sql: table =>
-        `(SELECT ${aggregate} FROM ${from} WHERE ${[
+      sql: table => {
+        const alias = aggregateAlias(table);
+        const junction = `${alias}_j`;
+        const from = through
+          ? `${info.table} ${alias} JOIN ${info.joinTable} ${junction} ON ${junction}.${info.joinTableTargetColumn} = ${alias}.${info.targetColumn}`
+          : `${info.table} ${alias}`;
+        const correlated = through
+          ? `${junction}.${info.joinTableSourceColumn}`
+          : `${alias}.${info.targetColumn}`;
+        const guards = info.hasRevisions
+          ? [`${alias}._old_rev_of IS NULL`, `${alias}._rev_deleted IS NOT TRUE`]
+          : [];
+        return `(SELECT ${aggregate(alias)} FROM ${from} WHERE ${[
           `${correlated} = ${table}.${info.sourceColumn}`,
           ...guards,
-        ].join(' AND ')})`,
+        ].join(' AND ')})`;
+      },
     };
     return prepared;
   };

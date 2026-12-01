@@ -70,6 +70,23 @@ type RevisionLiteral = FilterWhereLiteral<
   FilterWhereOperators<RevisionDataRecord>
 >;
 
+let explainSavepoints = 0;
+const clientQueues = new WeakMap<object, Promise<unknown>>();
+
+/** Run `execute` after earlier calls queued on the same client have settled. */
+function serializeOnClient<T>(client: object, execute: () => Promise<T>): Promise<T> {
+  const previous = clientQueues.get(client) ?? Promise.resolve();
+  const result = previous.then(execute, execute);
+  clientQueues.set(
+    client,
+    result.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return result;
+}
+
 /**
  * Typed facade around the legacy `QueryBuilder`. It injects default
  * revision-aware predicates, exposes the fluent DAL surface, and keeps the
@@ -631,7 +648,7 @@ class FilterWhereBuilder<
    *
    * @param execute Runs a terminal method on the copy it receives.
    */
-  async toSQL(execute?: (query: this) => unknown): Promise<SqlStatement> {
+  async toSQL(execute?: (query: this) => PromiseLike<unknown>): Promise<SqlStatement> {
     return (await this._captureStatement(execute)).statement;
   }
 
@@ -648,11 +665,11 @@ class FilterWhereBuilder<
     options?: ExplainOptions<Format>
   ): Promise<ExplainResult<Format>>;
   explain<Format extends ExplainFormat = 'text'>(
-    execute: (query: this) => unknown,
+    execute: (query: this) => PromiseLike<unknown>,
     options?: ExplainOptions<Format>
   ): Promise<ExplainResult<Format>>;
   explain(
-    executeOrOptions?: ((query: this) => unknown) | ExplainOptions,
+    executeOrOptions?: ((query: this) => PromiseLike<unknown>) | ExplainOptions,
     maybeOptions?: ExplainOptions
   ): Promise<string | JsonObject[]> {
     const execute = typeof executeOrOptions === 'function' ? executeOrOptions : undefined;
@@ -675,15 +692,20 @@ class FilterWhereBuilder<
         !/^SELECT\b/.test(statement.text) || /\bFOR UPDATE\b/.test(statement.text);
       let result: Awaited<ReturnType<typeof explainOn>>;
       if (analyze && changesRows) {
-        const rolledBack = async (client: QueryExecutor) => {
-          await dal.query('SAVEPOINT __rev_dal_explain', [], client);
-          try {
-            return await explainOn(client);
-          } finally {
-            await dal.query('ROLLBACK TO SAVEPOINT __rev_dal_explain', [], client);
-            await dal.query('RELEASE SAVEPOINT __rev_dal_explain', [], client);
-          }
-        };
+        // Savepoints on one client nest by name, so overlapping sequences
+        // could roll back each other's savepoint and let a write survive. Run
+        // them one at a time per client, each under its own name.
+        const rolledBack = (client: QueryExecutor) =>
+          serializeOnClient(client, async () => {
+            const savepoint = `__rev_dal_explain_${++explainSavepoints}`;
+            await dal.query(`SAVEPOINT ${savepoint}`, [], client);
+            try {
+              return await explainOn(client);
+            } finally {
+              await dal.query(`ROLLBACK TO SAVEPOINT ${savepoint}`, [], client);
+              await dal.query(`RELEASE SAVEPOINT ${savepoint}`, [], client);
+            }
+          });
         if (transaction) {
           result = await rolledBack(transaction);
         } else if (typeof dal.transaction === 'function') {
@@ -703,7 +725,7 @@ class FilterWhereBuilder<
   }
 
   private async _captureStatement(
-    execute?: (query: this) => unknown
+    execute?: (query: this) => PromiseLike<unknown>
   ): Promise<{ statement: SqlStatement; transaction: QueryExecutor | null }> {
     const fork = this._fork();
     const capture: StatementCapture = {};

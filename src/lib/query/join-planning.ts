@@ -229,9 +229,10 @@ export function addSimpleJoin(
   // Mark this relation for result processing
   (builder._simpleJoins ??= Object.create(null))[relationName] = joinInfo;
   // An inline to-one join provides the same data as an earlier default batch
-  // load. Keep explicit _apply callbacks, which can change the loaded result.
+  // load. Keep batch loads with an _apply callback or fields, which change the
+  // loaded result.
   const batch = builder._complexJoins?.[relationName];
-  if (joinInfo.cardinality === 'one' && batch && !batch._apply) {
+  if (joinInfo.cardinality === 'one' && batch && !batch._apply && batch.fields === undefined) {
     delete builder._complexJoins?.[relationName];
   }
   return target;
@@ -282,12 +283,17 @@ export function addComplexJoin(
     debug.db(`Warning: Unknown relation '${relationName}' for table '${builder.tableName}'`);
     return;
   }
+  let fields: readonly string[] | undefined;
   if ((relationSpec as JsonObject).fields !== undefined) {
-    assertJoinFields(
-      builder._getRelatedModel(relationName, joinInfo),
-      relationName,
-      (relationSpec as JsonObject).fields
-    );
+    const target = builder._getRelatedModel(relationName, joinInfo);
+    // Copy the list so later changes to the caller's array are not loaded.
+    fields = Object.freeze([...assertJoinFields(target, relationName, relationSpec.fields)]);
+    const key = target ? joinTargetKeyField(target, joinInfo.targetColumn) : undefined;
+    if (key && target?.schema[key].isSensitive) {
+      throw new TypeError(
+        `getJoin() fields for '${relationName}' cannot be used: the relation joins on the sensitive field '${key}'.`
+      );
+    }
   }
 
   // For complex joins, we'll need to handle them during result processing
@@ -297,6 +303,7 @@ export function addComplexJoin(
   }
   builder._complexJoins[relationName] = {
     ...(relationSpec as JsonObject),
+    ...(fields ? { fields } : {}),
     joinInfo,
   } as ComplexJoinSpec;
 }
@@ -488,7 +495,7 @@ function assertJoinFields(
   target: Pick<typeof Model, 'schema' | '_getDbFieldName'> | null,
   relationName: string,
   fields: unknown
-): void {
+): readonly string[] {
   if (!Array.isArray(fields) || fields.length === 0) {
     throw new TypeError(`getJoin() fields for '${relationName}' must list at least one field.`);
   }
@@ -515,6 +522,7 @@ function assertJoinFields(
       );
     }
   }
+  return fields as readonly string[];
 }
 
 /**

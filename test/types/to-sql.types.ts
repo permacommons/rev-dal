@@ -44,3 +44,8 @@ const countPlan = Job.filterWhere({}).explain(query => query.count(), { format: 
 type _countPlan = Expect<Equal<Awaited<typeof countPlan>, JsonObject[]>>;
 // @ts-expect-error Only text and JSON plans are supported
 Job.filterWhere({}).explain({ format: 'yaml' });
+// @ts-expect-error The callback must return the terminal call's promise
+Job.filterWhere({}).toSQL(query => {
+  query.run();
+});
+Job.filterWhere({}).toSQL(query => query.select('id'));

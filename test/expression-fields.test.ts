@@ -134,6 +134,7 @@ test('expressions group, aggregate and select distinct rows', async () => {
   assert.equal(await Authors().filterWhere({}).average('usernameLength'), 16 / 3);
   const longest = await Authors()
     .filterWhere({})
+    .includeSensitive(['emailDomain'])
     .groupBy('emailDomain')
     .aggregateGrouped('MAX', { aggregateField: 'usernameLength' });
   assert.equal(longest.get('example.org'), 3);
@@ -258,4 +259,27 @@ test('declarations are checked when the model initializes', () => {
     declare({ title: types.expression(({ sql, col }) => sql`${col('id')}`) }),
     /clashes with a field or relation/
   );
+});
+
+test('aggregates return sensitive values only with includeSensitive', async () => {
+  await assert.rejects(
+    Authors().filterWhere({}).groupBy('emailDomain').aggregateGrouped('COUNT'),
+    /requires includeSensitive\('emailDomain'\)/
+  );
+  await assert.rejects(
+    Authors().filterWhere({}).groupBy('email').aggregateGrouped('COUNT'),
+    /requires includeSensitive\('email'\)/
+  );
+  await assert.rejects(
+    Authors().filterWhere({}).groupBy('id').aggregateGrouped('MAX', { aggregateField: 'email' }),
+    /requires includeSensitive\('email'\)/
+  );
+  const counts = await Authors()
+    .filterWhere({})
+    .includeSensitive(['email'])
+    .groupBy('email')
+    .aggregateGrouped('COUNT');
+  assert.equal(counts.get('ann@example.org'), 1);
+  // Filtering and ordering by a sensitive field remain allowed.
+  assert.equal(await Authors().filterWhere({ emailDomain: 'example.com' }).count(), 1);
 });

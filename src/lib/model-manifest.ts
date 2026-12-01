@@ -339,7 +339,11 @@ type AggregateKeyError<Manifest extends ModelManifest> = {
         : [ManifestRelationTargetData<Manifest, Relation>] extends [never]
           ? never
           : Field extends keyof ManifestRelationTargetData<Manifest, Relation>
-            ? never
+            ? Fn extends 'SUM' | 'AVG'
+              ? NonNullable<ManifestRelationTargetData<Manifest, Relation>[Field]> extends number
+                ? never
+                : `Expression '${K & string}': ${Fn & string} requires a numeric field; '${Field & string}' is not numeric`
+              : never
             : `Expression '${K & string}': '${Field & string}' is not a field of relation '${Relation}'`
       : `Expression '${K & string}': '${Relation}' is not a to-many relation of this model`
     : never;

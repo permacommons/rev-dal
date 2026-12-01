@@ -17,7 +17,8 @@ import { resolveTestConfig } from './helpers/postgres-fixture.js';
 const threadManifest = {
   tableName: 'ag_threads',
   hasRevisions: false as const,
-  schema: { id: types.string(), title: types.string() },
+  schema: { id: types.string(), title: types.string(), forumId: types.string() },
+  camelToSnake: { forumId: 'forum_id' },
   relations: [
     {
       name: 'comments',
@@ -65,7 +66,24 @@ const tagManifest = {
   schema: { id: types.string(), label: types.string() },
 } as const satisfies ModelManifest;
 
+// Aggregates over another aggregate nest correlated subqueries.
+const forumManifest = {
+  tableName: 'ag_forums',
+  hasRevisions: false as const,
+  schema: { id: types.string() },
+  relations: [
+    {
+      name: 'threads',
+      target: () => referenceModel(threadManifest),
+      targetKey: 'forumId',
+      cardinality: 'many',
+    },
+  ],
+  expressions: { totalComments: types.sum('threads', 'commentCount') },
+} as const satisfies ModelManifest;
+
 defineModel(threadManifest);
+defineModel(forumManifest);
 defineModel(commentManifest);
 defineModel(tagManifest);
 
@@ -78,7 +96,9 @@ before(async () => {
   schemaName = `rev_dal_ag_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   await dal.query(`CREATE SCHEMA ${schemaName}`);
   await dal.query(`
-    CREATE TABLE ${schemaName}.ag_threads (id TEXT PRIMARY KEY, title TEXT);
+    CREATE TABLE ${schemaName}.ag_threads (id TEXT PRIMARY KEY, title TEXT, forum_id TEXT);
+    CREATE TABLE ${schemaName}.ag_forums (id TEXT PRIMARY KEY);
+    INSERT INTO ${schemaName}.ag_forums VALUES ('f1'), ('f2');
     CREATE TABLE ${schemaName}.ag_comments (
       id TEXT PRIMARY KEY, thread_id TEXT, score INTEGER, created_at TIMESTAMPTZ,
       _rev_id TEXT, _rev_user TEXT, _rev_date TIMESTAMPTZ, _rev_tags TEXT[],
@@ -86,7 +106,7 @@ before(async () => {
     );
     CREATE TABLE ${schemaName}.ag_tags (id TEXT PRIMARY KEY, label TEXT);
     CREATE TABLE ${schemaName}.ag_thread_tags (thread_id TEXT, tag_id TEXT);
-    INSERT INTO ${schemaName}.ag_threads VALUES ('t1', 'busy'), ('t2', 'quiet'), ('t3', 'empty');
+    INSERT INTO ${schemaName}.ag_threads VALUES ('t1', 'busy', 'f1'), ('t2', 'quiet', 'f1'), ('t3', 'empty', 'f2');
     INSERT INTO ${schemaName}.ag_comments (id, thread_id, score, created_at) VALUES
       ('c1', 't1', 2, '2026-01-01T00:00:00Z'), ('c2', 't1', 4, '2026-01-05T00:00:00Z'), ('c3', 't2', 3, '2026-01-03T00:00:00Z');
     -- Archived and deleted revisions are excluded from the aggregates.
@@ -198,4 +218,16 @@ test('aggregate declarations are checked', async () => {
         .select('badField' as never),
     /not a persisted or expression field/
   );
+});
+
+test('an aggregate over an aggregate correlates each level with its own parent', async () => {
+  const forums = await dal
+    .getModel(forumManifest)
+    .filterWhere({})
+    .orderBy('id')
+    .select('id', 'totalComments');
+  assert.deepEqual(forums, [
+    { id: 'f1', totalComments: 3 },
+    { id: 'f2', totalComments: 0 },
+  ]);
 });

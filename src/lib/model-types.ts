@@ -372,8 +372,14 @@ export type ExpressionData<TInstance> = TInstance extends {
 /** Fields a query can filter on: persisted fields and expression fields. */
 export type FilterableData<TData, TInstance> = TData & ExpressionData<TInstance>;
 
-export type SelectableData<TData, TInstance> = TData &
-  ExpressionData<TInstance> &
+export type SelectableData<TData, TInstance> = PersistedSelectableData<TData, TInstance> &
+  ExpressionData<TInstance>;
+
+/**
+ * Persisted and revision fields, without expression fields. Used where a
+ * query compares columns directly: batch `_apply` filters and correlations.
+ */
+export type PersistedSelectableData<TData, TInstance> = TData &
   (TInstance extends { newRevision: unknown } ? RevisionFieldMap : Record<never, never>);
 
 /**
@@ -448,7 +454,9 @@ export type FilterWhereJoinSpec<
               : readonly string[];
             _apply?: (
               builder: JoinApplyBuilder<
-                Name extends keyof TBatchData ? BatchRelationData<TBatchData>[Name] : JsonObject
+                Name extends keyof TBatchData
+                  ? PersistedSelectableModelData<TBatchData[Name]['target']>
+                  : JsonObject
               >
             ) => unknown;
           });
@@ -776,6 +784,12 @@ export type SelectableModelData<Model> = SelectableData<
   Model extends { prototype: infer Instance } ? Instance : unknown
 >;
 
+/** A model's persisted and revision fields, without expression fields. */
+export type PersistedSelectableModelData<Model> = PersistedSelectableData<
+  PersistedModelData<Model>,
+  Model extends { prototype: infer Instance } ? Instance : unknown
+>;
+
 /**
  * Query builder with typed predicates, revision guards, and helpers.
  */
@@ -1022,7 +1036,21 @@ export interface FilterWhereQueryBuilder<
     relation: Name,
     field: RelatedField<BatchRelationData<TBatchData>, Name>,
     value: unknown,
-    operator: RelatedComparison
+    operator: Exclude<RelatedComparison, 'IS' | 'IS NOT'>
+  ): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance,
+    TRelations,
+    TRelationData,
+    TBatchData,
+    THasRevisions
+  >;
+  whereRelated<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<BatchRelationData<TBatchData>, Name>,
+    value: null | boolean,
+    operator: 'IS' | 'IS NOT'
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -1034,7 +1062,7 @@ export interface FilterWhereQueryBuilder<
   >;
   whereExists<Target extends { tableName: string }>(
     model: Target,
-    options: ModelCorrelationOptions<Target, SelectableData<TData, TInstance>>
+    options: ModelCorrelationOptions<Target, PersistedSelectableData<TData, TInstance>>
   ): this;
   whereIn(
     field: Extract<keyof FilterableData<TData, TInstance>, string>,
@@ -1078,7 +1106,7 @@ export interface FilterWhereQueryBuilder<
    * The callback receives a copy of this query; without one, the statement is
    * the one `run()` would send.
    */
-  toSQL(execute?: (query: this) => unknown): Promise<SqlStatement>;
+  toSQL(execute?: (query: this) => PromiseLike<unknown>): Promise<SqlStatement>;
   /**
    * Run `EXPLAIN` on the statement `toSQL()` would return and return the plan.
    * The callback, if given, selects the terminal method as for `toSQL()`.
@@ -1087,7 +1115,7 @@ export interface FilterWhereQueryBuilder<
     options?: ExplainOptions<Format>
   ): Promise<ExplainResult<Format>>;
   explain<Format extends ExplainFormat = 'text'>(
-    execute: (query: this) => unknown,
+    execute: (query: this) => PromiseLike<unknown>,
     options?: ExplainOptions<Format>
   ): Promise<ExplainResult<Format>>;
   withTransaction(transaction: PoolClient): this;

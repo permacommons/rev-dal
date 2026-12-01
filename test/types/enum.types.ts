@@ -70,3 +70,25 @@ Job.create({ status: 'done' });
 const priority = types.string().enum(['low', 'high'] as const);
 // @ts-expect-error Defaults must be listed values
 priority.default('medium');
+
+// notNull() survives enum() narrowing in either order.
+const Phase = referenceModel({
+  tableName: 'phases',
+  hasRevisions: false,
+  schema: {
+    id: types.string().uuid(4),
+    before: types
+      .string()
+      .notNull()
+      .enum(['ready', 'done'] as const),
+    after: types
+      .string()
+      .enum(['ready', 'done'] as const)
+      .notNull(),
+  },
+} as const satisfies ModelManifest);
+declare const phase: Awaited<ReturnType<typeof Phase.get>>;
+type _notNullBefore = Expect<Equal<typeof phase.before, 'ready' | 'done'>>;
+type _notNullAfter = Expect<Equal<typeof phase.after, 'ready' | 'done'>>;
+// @ts-expect-error Not-null enum fields reject null on create
+Phase.create({ before: null });

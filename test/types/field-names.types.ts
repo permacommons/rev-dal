@@ -133,3 +133,6 @@ Untyped.filterWhere({})
   .whereRelated('rel', 'x', 1)
   .aggregateGrouped('AVG', { aggregateField: 'n' });
 Untyped.orderBy('anything').orderByRelation('rel', 'x');
+Comment.filterWhere({}).whereRelated('thread', 'attachedType', null, 'IS NOT');
+// @ts-expect-error IS and IS NOT compare with null or a boolean
+Comment.filterWhere({}).whereRelated('thread', 'replyCount', 3, 'IS');

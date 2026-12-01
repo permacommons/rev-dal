@@ -59,6 +59,8 @@ const postManifest = {
       through: { table: 'fn_post_tags', sourceForeignKey: 'post_id', targetForeignKey: 'tag_id' },
       cardinality: 'many',
     },
+    // No model is registered for this table.
+    { name: 'legacy', targetTable: 'fn_legacy', targetKey: 'post_id', cardinality: 'many' },
   ],
 } as const satisfies ModelManifest;
 
@@ -82,6 +84,8 @@ before(async () => {
       id TEXT PRIMARY KEY, author_id TEXT, score INTEGER, urls TEXT[], created_at TIMESTAMPTZ
     );
     CREATE TABLE ${schemaName}.fn_post_tags (post_id TEXT, tag_id TEXT, tagged_at TIMESTAMPTZ);
+    CREATE TABLE ${schemaName}.fn_legacy (post_id TEXT, note TEXT);
+    INSERT INTO ${schemaName}.fn_legacy VALUES ('p2', 'kept');
     INSERT INTO ${schemaName}.fn_authors VALUES ('ann', 'Ann', 5), ('bob', NULL, 1);
     INSERT INTO ${schemaName}.fn_tags VALUES ('t1', 'news'), ('t2', 'help');
     INSERT INTO ${schemaName}.fn_posts VALUES
@@ -136,6 +140,11 @@ const rejected: Array<[string, () => unknown, RegExp]> = [
     'whereRelated operator',
     () => Posts().filterWhere({}).whereRelated('author', 'karma', 1, '= 1 OR true OR 1 ='),
     /does not support the operator/,
+  ],
+  [
+    'whereRelated IS with a value other than null or a boolean',
+    () => Posts().filterWhere({}).whereRelated('author', 'karma', 3, 'IS'),
+    /IS and IS NOT compare with null or a boolean/,
   ],
   [
     'whereRelated unknown relation',
@@ -217,4 +226,12 @@ test('field names, relation paths and listed operators still work', async () => 
   assert.deepEqual(ids(await Posts().filterWhere({}).whereIn('id', ['p1'])), ['p1']);
   assert.deepEqual(ids(await Posts().orderBy('id').contains('urls', 'b')), ['p2']);
   assert.deepEqual(ids(await Posts().filterWhere({ authorId: 'ann', score: undefined })), ['p1']);
+});
+
+test('relations without a registered model filter by plain column names', async () => {
+  assert.equal(await Posts().filterWhere({}).whereRelated('legacy', 'note', 'kept').count(), 1);
+  assert.throws(
+    () => Posts().filterWhere({}).whereRelated('legacy', injected, 1),
+    /requires a column name/
+  );
 });

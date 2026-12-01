@@ -428,3 +428,47 @@ test('explain({ analyze: true }) rolls back writes and locks', async () => {
     await dal.query(`UPDATE ${schemaName}.ts_jobs SET attempts = 0`, [], client);
   });
 });
+
+test('overlapping analyzed explains on one transaction each roll back their own write', async () => {
+  await dal.transaction(async client => {
+    const pending = () => Jobs().filterWhere({ status: 'pending' }).withTransaction(client).count();
+    const before = await pending();
+    assert.ok(before > 0);
+
+    // Force both rollbacks to run before either release:
+    // A: SAVEPOINT, DELETE … B: SAVEPOINT, DELETE … A: ROLLBACK, B: ROLLBACK, A: RELEASE.
+    // With shared savepoint names, both rollbacks then target B's savepoint and
+    // A's delete survives. A second explain that waits for the first never
+    // reaches its rollback, so the first proceeds after a bounded wait.
+    const query = dal.query;
+    let second: Promise<unknown> | undefined;
+    let secondAtRollback!: () => void;
+    const secondReady = new Promise<void>(resolve => {
+      secondAtRollback = resolve;
+    });
+    const explainDelete = () =>
+      Jobs()
+        .filterWhere({ status: 'pending' })
+        .explain(q => q.delete({ transaction: client }), { analyze: true });
+    dal.query = (async (text: string, ...rest: unknown[]) => {
+      if (text.startsWith('ROLLBACK TO SAVEPOINT')) {
+        if (!second) {
+          second = explainDelete();
+          await Promise.race([secondReady, new Promise(resolve => setTimeout(resolve, 200))]);
+        } else {
+          secondAtRollback();
+          // Let the first rollback be sent before this one.
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+      return (query as (...args: unknown[]) => unknown).call(dal, text, ...rest);
+    }) as typeof dal.query;
+    try {
+      await explainDelete();
+      await second;
+    } finally {
+      dal.query = query;
+    }
+    assert.equal(await pending(), before, 'neither analyzed delete survives');
+  });
+});

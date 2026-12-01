@@ -194,9 +194,10 @@ export class StringType<
    */
   enum<Values extends readonly string[]>(
     values: Values
-  ): StringType<TRequired, EnumValue<Values, TValue>>;
+  ): StringType<TRequired, EnumValue<Values, TValue>> &
+    (this extends NotNullField ? NotNullField : unknown);
   enum(value: string): this;
-  enum(values: string | readonly string[]): this {
+  enum(values: string | readonly string[]): unknown {
     this.enumValues = typeof values === 'string' ? [values] : [...values];
     return this;
   }

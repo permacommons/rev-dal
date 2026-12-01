@@ -143,3 +143,22 @@ const unknownField = {
 } as const satisfies ModelManifest;
 // @ts-expect-error Aggregated fields must exist on the target
 referenceModel(unknownField);
+
+// Batch filters and correlations compare columns, so they take persisted fields only.
+Post.filterWhere({}).getJoin({
+  // @ts-expect-error _apply filters do not accept expression fields
+  author: { _apply: builder => builder.filterWhere({ usernameLength: 3 }) },
+});
+Post.filterWhere({}).getJoin({ author: { fields: ['usernameLength'] } });
+Author.filterWhere({}).whereExists(Post, {
+  // @ts-expect-error Correlations do not accept expression fields
+  correlate: [['authorId', '=', 'usernameLength']],
+});
+Author.filterWhere({}).whereExists(Post, { correlate: [['authorId', '=', 'id']] });
+
+const nonNumericSum = {
+  ...unknownRelation,
+  expressions: { total: types.sum('comments', 'createdAt') },
+} as const satisfies ModelManifest;
+// @ts-expect-error SUM and AVG require a numeric field
+referenceModel(nonNumericSum);

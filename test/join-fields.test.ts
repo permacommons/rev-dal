@@ -44,6 +44,13 @@ const noticeManifest = {
       cardinality: 'one',
     },
     {
+      name: 'actorByEmail',
+      target: () => referenceModel(actorManifest),
+      sourceKey: 'actorId',
+      targetKey: 'email',
+      cardinality: 'one',
+    },
+    {
       name: 'replies',
       target: () => referenceModel(replyManifest),
       sourceKey: 'id',
@@ -195,5 +202,32 @@ test('fields cannot be combined with without()', async () => {
       .getJoin({ actor: { fields: ['displayName'], _apply: builder => builder.without('bio') } })
       .run(),
     /cannot be combined with without/
+  );
+});
+
+test('a later inline join on the relation keeps its projection', async () => {
+  const [notice] = await Notices()
+    .filterWhere({ id: 'n1' })
+    .getJoin({ actor: { fields: ['displayName'] } })
+    .orderBy('actor.displayName');
+  assert.deepEqual({ ...(notice.actor as object) }, { id: 'ann', displayName: 'Ann' });
+  assert.ok(Object.isFrozen(notice.actor));
+});
+
+test('fields are fixed when getJoin() is called and never return a sensitive key', async () => {
+  const fields: string[] = ['displayName'];
+  const query = Notices()
+    .filterWhere({ id: 'n1' })
+    .getJoin({ actor: { fields: fields as ['displayName'] } });
+  fields.push('email');
+  const [notice] = await query;
+  assert.deepEqual({ ...(notice.actor as object) }, { id: 'ann', displayName: 'Ann' });
+
+  assert.throws(
+    () =>
+      Notices()
+        .filterWhere({})
+        .getJoin({ actorByEmail: { fields: ['displayName'] } }),
+    /joins on the sensitive field/
   );
 });

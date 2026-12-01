@@ -1,3 +1,4 @@
+import { compileExpression, RelationAggregateType } from './expression.js';
 import { createFilterWhereStatics } from './filter-where.js';
 import {
   getModelHandleColumns,
@@ -19,6 +20,7 @@ import type {
 } from './model-manifest.js';
 import { getAllManifests, getManifest, registerManifest } from './model-registry.js';
 import type { DataAccessLayer, InstanceMethod, JsonObject } from './model-types.js';
+import revision from './revision.js';
 
 const filterWhereStaticsByTable = new Map<string, ReturnType<typeof createFilterWhereStatics>>();
 
@@ -140,6 +142,12 @@ function initializeFromManifest<Manifest extends ModelManifest>(
     options.instanceMethods = manifest.instanceMethods as Record<string, InstanceMethod<Instance>>;
   }
 
+  // Check expression declarations before initializeModel() registers the
+  // model, so a failing declaration leaves no partial registry entry behind.
+  if (manifest.expressions) {
+    assertExpressionDeclarations(manifest);
+  }
+
   const { model, isNew } = initializeModel<Data, Virtual, Instance>(options);
   if (isNew && manifest.expressions) {
     const runtime = model as unknown as {
@@ -177,6 +185,34 @@ function initializeFromManifest<Manifest extends ModelManifest>(
   }
 
   return model as InferConstructor<Manifest>;
+}
+
+/**
+ * Validate a manifest's expression declarations against its own schema and
+ * relations, the same checks `Model.defineExpression()` applies.
+ */
+function assertExpressionDeclarations(manifest: ModelManifest): void {
+  const schema: Record<string, { isVirtual?: boolean; isSensitive?: boolean }> = {
+    ...manifest.schema,
+    ...(manifest.hasRevisions ? (revision.getSchema() as Record<string, object>) : {}),
+  };
+  const relations = new Set((manifest.relations ?? []).map(relation => relation.name));
+  for (const [name, declaration] of Object.entries(manifest.expressions ?? {})) {
+    if (Object.hasOwn(schema, name) || relations.has(name)) {
+      throw new TypeError(
+        `Expression field '${name}' on '${manifest.tableName}' clashes with a field or relation.`
+      );
+    }
+    if (declaration instanceof RelationAggregateType) {
+      if (!relations.has(declaration.relation)) {
+        throw new TypeError(
+          `Expression field '${name}' aggregates '${declaration.relation}', which is not a declared relation of '${manifest.tableName}'.`
+        );
+      }
+    } else {
+      compileExpression(name, declaration, { schema, _getDbFieldName: field => field });
+    }
+  }
 }
 
 /**

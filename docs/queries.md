@@ -88,6 +88,9 @@ where anything else throws a `TypeError` before a statement is built:
   the manifest does not describe. Name it like a field (`joinedOn` for
   `joined_on`) or as the column; it must be a plain identifier. For a through
   relation declared with `cardinality: 'one'`, pass `{ source: 'junction' }`.
+- A relation to a table without a registered model has no schema to check.
+  `whereRelated()` and `orderByRelation()` accept a plain column name for it,
+  converted from camelCase like junction columns.
 
 Unknown relations throw rather than being ignored. Queries that need a column
 outside the manifest, or an expression, belong in
@@ -463,12 +466,17 @@ things.forEach(thing => {
 
 Supports `COUNT`, `AVG`, `SUM`, `MIN`, `MAX`. Returns `Map<string, number>` keyed by the first `groupBy` field. For aggregates other than COUNT, specify `aggregateField` option.
 
+Grouping keys and aggregated values are returned to the caller, so a sensitive
+field or expression used as either requires `includeSensitive()`, as for
+`select()`. The same applies to `average()`. Filtering and ordering by
+sensitive fields need no opt-in.
+
 ### Inspecting generated SQL
 
 `toSQL()` returns the statement a query would send, as `{ text, params }`,
 without sending it. Without an argument it describes `run()`. To describe
 another terminal method, pass a callback that calls it on the query it
-receives:
+receives and returns its result:
 
 ```ts
 const query = ForumComment.filterWhere({})
@@ -530,7 +538,8 @@ runs the statement inside a savepoint and rolls back to it afterwards: within
 the query's transaction when it has one, otherwise within a new transaction.
 Rolling back undoes the rows written and releases the locks taken, but not
 effects outside the transaction, such as sequence values the statement
-consumed. Analyzing a read executes it normally.
+consumed. Analyzed writes on the same transaction client run one at a time.
+Analyzing a read executes it normally.
 
 ## Batch Loading Relations
 
@@ -557,8 +566,9 @@ page.rows[0].actor; // Readonly<{ id: string; displayName: string }> | null
 ```
 
 The relation is then a plain read-only row of the listed fields and the target
-field the relation joins on, not a model instance. Fields must be persisted and
-not sensitive. `fields` composes with an `_apply` callback's filters, ordering
+field the relation joins on, not a model instance. Fields must be persisted or
+expression fields and not sensitive, and the field the relation joins on must
+not be sensitive either. The list is read when `getJoin()` is called. `fields` composes with an `_apply` callback's filters, ordering
 and limit, but not with `without()`. Revision guards on the target still
 apply, and feed cursors and pagination are unaffected.
 
