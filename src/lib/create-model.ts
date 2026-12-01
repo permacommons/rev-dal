@@ -1,5 +1,8 @@
+import { compileExpression, RelationAggregateType } from './expression.js';
 import { createFilterWhereStatics } from './filter-where.js';
 import {
+  getModelHandleColumns,
+  getModelHandleHasRevisions,
   getModelHandleTableName,
   getRegisteredModel,
   registerModelHandle,
@@ -13,9 +16,11 @@ import type {
   InferInstance,
   ManifestVirtualFields,
   ModelManifest,
+  RelationKeyCheck,
 } from './model-manifest.js';
-import { getAllManifests, registerManifest } from './model-registry.js';
+import { getAllManifests, getManifest, registerManifest } from './model-registry.js';
 import type { DataAccessLayer, InstanceMethod, JsonObject } from './model-types.js';
+import revision from './revision.js';
 
 const filterWhereStaticsByTable = new Map<string, ReturnType<typeof createFilterWhereStatics>>();
 
@@ -67,21 +72,44 @@ function initializeFromManifest<Manifest extends ModelManifest>(
   type Virtual = ManifestVirtualFields<Manifest>;
   type Instance = InferInstance<Manifest>;
 
-  // Extract relation definitions, resolving target functions to targetTable strings
+  // Extract relation definitions, resolving target functions to targetTable
+  // strings and defaulting revision guards from the target manifest
   const relationDefinitions = manifest.relations
     ? manifest.relations.map(relation => {
         const { target, ...rest } = relation;
 
         if (rest.targetTable != null || typeof target !== 'function') return rest;
 
-        const targetModel = target() as { tableName?: unknown } | null | undefined;
+        const targetModel = (target as () => unknown)() as
+          | { tableName?: unknown }
+          | null
+          | undefined;
         const targetTable = getModelHandleTableName(targetModel) ?? targetModel?.tableName;
         if (typeof targetTable !== 'string' || !targetTable) {
           throw new TypeError(
             `Relation '${rest.name}' target() must return a model with a table name.`
           );
         }
-        return { ...rest, targetTable };
+
+        const targetHasRevisions =
+          getModelHandleHasRevisions(targetModel) ?? getManifest(targetTable)?.hasRevisions;
+        if (rest.hasRevisions === true && targetHasRevisions === false) {
+          throw new TypeError(
+            `Relation '${rest.name}' on '${manifest.tableName}' declares hasRevisions: true, ` +
+              `but its target '${targetTable}' has no revisions.`
+          );
+        }
+        const hasRevisions = rest.hasRevisions ?? targetHasRevisions;
+
+        // targetKey names a field of the target; resolve it to its column.
+        const targetColumns =
+          getModelHandleColumns(targetModel) ?? getManifest(targetTable)?.camelToSnake;
+        // An omitted targetKey is the target's id field, which may be mapped too.
+        const targetColumn = rest.targetColumn ?? targetColumns?.[rest.targetKey ?? 'id'];
+        const resolved = targetColumn === undefined ? rest : { ...rest, targetColumn };
+        return hasRevisions === undefined
+          ? { ...resolved, targetTable }
+          : { ...resolved, targetTable, hasRevisions };
       })
     : null;
 
@@ -116,7 +144,21 @@ function initializeFromManifest<Manifest extends ModelManifest>(
     options.instanceMethods = manifest.instanceMethods as Record<string, InstanceMethod<Instance>>;
   }
 
-  const { model } = initializeModel<Data, Virtual, Instance>(options);
+  // Check expression declarations before initializeModel() registers the
+  // model, so a failing declaration leaves no partial registry entry behind.
+  if (manifest.expressions) {
+    assertExpressionDeclarations(manifest);
+  }
+
+  const { model, isNew } = initializeModel<Data, Virtual, Instance>(options);
+  if (isNew && manifest.expressions) {
+    const runtime = model as unknown as {
+      defineExpression(name: string, declaration: unknown): void;
+    };
+    for (const [name, declaration] of Object.entries(manifest.expressions)) {
+      runtime.defineExpression(name, declaration);
+    }
+  }
 
   const filterStatics = filterWhereStaticsByTable.get(manifest.tableName);
   if (filterStatics) {
@@ -145,6 +187,34 @@ function initializeFromManifest<Manifest extends ModelManifest>(
   }
 
   return model as InferConstructor<Manifest>;
+}
+
+/**
+ * Validate a manifest's expression declarations against its own schema and
+ * relations, the same checks `Model.defineExpression()` applies.
+ */
+function assertExpressionDeclarations(manifest: ModelManifest): void {
+  const schema: Record<string, { isVirtual?: boolean; isSensitive?: boolean }> = {
+    ...manifest.schema,
+    ...(manifest.hasRevisions ? (revision.getSchema() as Record<string, object>) : {}),
+  };
+  const relations = new Set((manifest.relations ?? []).map(relation => relation.name));
+  for (const [name, declaration] of Object.entries(manifest.expressions ?? {})) {
+    if (Object.hasOwn(schema, name) || relations.has(name)) {
+      throw new TypeError(
+        `Expression field '${name}' on '${manifest.tableName}' clashes with a field or relation.`
+      );
+    }
+    if (declaration instanceof RelationAggregateType) {
+      if (!relations.has(declaration.relation)) {
+        throw new TypeError(
+          `Expression field '${name}' aggregates '${declaration.relation}', which is not a declared relation of '${manifest.tableName}'.`
+        );
+      }
+    } else {
+      compileExpression(name, declaration, { schema, _getDbFieldName: field => field });
+    }
+  }
 }
 
 /**
@@ -236,7 +306,10 @@ export function createModelProxy<Manifest extends ModelManifest>(
     },
   });
 
-  registerModelHandle(proxy, manifest.tableName);
+  registerModelHandle(proxy, manifest.tableName, {
+    hasRevisions: Boolean(manifest.hasRevisions),
+    camelToSnake: manifest.camelToSnake ?? {},
+  });
   return proxy;
 }
 
@@ -347,7 +420,7 @@ export function defineInstanceMethods<
  * @returns Typed model constructor
  */
 export function defineModel<Manifest extends ModelManifest>(
-  manifest: Manifest
+  manifest: Manifest & RelationKeyCheck<Manifest>
 ): ModelConstructorWithStatics<Manifest>;
 export function defineModel<
   Manifest extends ModelManifest,
@@ -355,7 +428,7 @@ export function defineModel<
   StaticMethods extends object = EmptyStaticMethods,
   InstanceMethods extends Record<string, InstanceMethod> = EmptyInstanceMethods,
 >(
-  manifest: Manifest,
+  manifest: Manifest & RelationKeyCheck<Manifest>,
   options?: {
     statics?: ExtraStatics;
     staticMethods?: StaticMethods;
@@ -371,7 +444,7 @@ export function defineModel<
   StaticMethods extends object = EmptyStaticMethods,
   InstanceMethods extends Record<string, InstanceMethod> = EmptyInstanceMethods,
 >(
-  manifest: Manifest,
+  manifest: Manifest & RelationKeyCheck<Manifest>,
   options?: {
     statics?: ExtraStatics;
     staticMethods?: StaticMethods;

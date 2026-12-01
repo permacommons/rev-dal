@@ -2,6 +2,7 @@ import type { Pool, PoolClient, QueryResult } from 'pg';
 import type { ModelSchemaField } from './model.js';
 import type { InferConstructor, ModelManifest } from './model-manifest.js';
 import type { JoinApplyBuilder, JoinOptions, ModelCorrelationOptions } from './query-builder.js';
+import type { SqlTag } from './sql-template.js';
 
 export type JsonValue = unknown;
 
@@ -175,7 +176,7 @@ export interface ModelInstanceCore<TData extends JsonObject, TVirtual extends Js
 
 /**
  * Concrete instance shape exported to application code. Combines the stored
- * fields inferred from the manifest (`TData`), any virtual/computed fields
+ * fields inferred from the manifest (`TData`), any virtual fields
  * (`TVirtual`), and the shared DAL behaviours defined in
  * {@link ModelInstanceCore}.
  */
@@ -350,8 +351,62 @@ export type VersionedModelInstance<
 export type RevisionDataRecord = JsonObject & RevisionFieldMap;
 
 /** Persisted fields available to a projection, including versioned metadata. */
-export type SelectableData<TData, TInstance> = TData &
+declare const expressionData: unique symbol;
+
+/**
+ * Carries a model's expression field types on its instance type, without
+ * exposing them as instance properties: expression fields are evaluated only
+ * when a query names them.
+ */
+export interface ExpressionFieldCarrier<TExpressions extends JsonObject> {
+  readonly [expressionData]?: TExpressions;
+}
+
+/** Expression field types of a model instance type. */
+export type ExpressionData<TInstance> = TInstance extends {
+  readonly [expressionData]?: infer TExpressions extends JsonObject;
+}
+  ? TExpressions
+  : Record<never, never>;
+
+/** Fields a query can filter on: persisted fields and expression fields. */
+export type FilterableData<TData, TInstance> = TData & ExpressionData<TInstance>;
+
+export type SelectableData<TData, TInstance> = PersistedSelectableData<TData, TInstance> &
+  ExpressionData<TInstance>;
+
+/**
+ * Persisted and revision fields, without expression fields. Used where a
+ * query compares columns directly: batch `_apply` filters and correlations.
+ */
+export type PersistedSelectableData<TData, TInstance> = TData &
   (TInstance extends { newRevision: unknown } ? RevisionFieldMap : Record<never, never>);
+
+/**
+ * A statement as rev-dal sends it to PostgreSQL: the SQL text and its bound
+ * parameter values. Returned by `toSQL()`.
+ */
+export interface SqlStatement {
+  readonly text: string;
+  readonly params: readonly unknown[];
+}
+
+export type ExplainFormat = 'text' | 'json';
+
+export interface ExplainOptions<Format extends ExplainFormat = ExplainFormat> {
+  /**
+   * Run the statement and report actual times and row counts. Statements that
+   * write or lock rows are rolled back to a savepoint afterwards.
+   */
+  analyze?: boolean;
+  /** `text` (default) returns the plan as a string; `json` as PostgreSQL's JSON plan. */
+  format?: Format;
+}
+
+/** A plan from `explain()`: a string for `text`, PostgreSQL's JSON plan array for `json`. */
+export type ExplainResult<Format extends ExplainFormat> = Format extends 'json'
+  ? JsonObject[]
+  : string;
 
 /** A terminal query returning plain, shallowly frozen rows rather than models. */
 export interface ProjectedQuery<Row> extends PromiseLike<Readonly<Row>[]> {
@@ -364,22 +419,84 @@ export type InstanceMethod<TInstance extends ModelInstance = ModelInstance> = (
   ...args: unknown[]
 ) => unknown;
 
+/**
+ * A relation with a typed `target()`: the target model and the target field
+ * the relation joins on.
+ */
+export interface BatchRelation<Target = unknown, Key extends string = string> {
+  readonly target: Target;
+  readonly key: Key;
+}
+
+/** Selectable data of each typed relation target. */
+export type BatchRelationData<TBatchData extends Record<string, BatchRelation>> = {
+  [Name in keyof TBatchData]: SelectableModelData<TBatchData[Name]['target']>;
+};
+
+type RelationTargetInstance<Relation extends BatchRelation> = Relation['target'] extends {
+  prototype: infer Instance;
+}
+  ? Instance
+  : unknown;
+
 export type FilterWhereJoinSpec<
   TRelations extends string,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
 > = keyof TBatchData extends never
   ? Partial<Record<TRelations, boolean | JsonObject>>
   : {
       [Name in TRelations]?:
         | boolean
         | (JsonObject & {
+            /** Load only these target fields, plus the key, as plain read-only rows. */
+            fields?: Name extends keyof TBatchData
+              ? readonly FieldName<BatchRelationData<TBatchData>[Name]>[]
+              : readonly string[];
             _apply?: (
               builder: JoinApplyBuilder<
-                Name extends keyof TBatchData ? TBatchData[Name] : JsonObject
+                Name extends keyof TBatchData
+                  ? PersistedSelectableModelData<TBatchData[Name]['target']>
+                  : JsonObject
               >
             ) => unknown;
           });
     };
+
+/** What a relation named in `getJoin()` adds to each returned instance. */
+type JoinedValue<Relation extends BatchRelation, Spec> = Spec extends {
+  fields: readonly (infer Field extends string)[];
+}
+  ? Readonly<
+      Pick<
+        SelectableModelData<Relation['target']>,
+        Extract<Field | Relation['key'], keyof SelectableModelData<Relation['target']>>
+      >
+    >
+  : RelationTargetInstance<Relation>;
+
+/**
+ * Relations loaded by `getJoin(spec)`: a to-one relation is its target or
+ * `null`, a to-many relation an array. Relations without a typed target are
+ * left as they are.
+ */
+export type JoinedRelations<
+  Spec,
+  TBatchData extends Record<string, BatchRelation>,
+  TRelationData extends Record<string, JsonObject>,
+> = {
+  [Name in keyof Spec as Name extends keyof TBatchData
+    ? Spec[Name] extends false | undefined
+      ? never
+      : Name
+    : never]: Name extends keyof TBatchData
+    ?
+        | (Name extends keyof TRelationData
+            ? JoinedValue<TBatchData[Name], Spec[Name]> | null
+            : JoinedValue<TBatchData[Name], Spec[Name]>[])
+        // A non-literal boolean may skip the join, leaving the property unset.
+        | ([Extract<Spec[Name], false>] extends [never] ? never : undefined)
+    : never;
+};
 
 export type ModelViewBuilder<
   TData extends JsonObject,
@@ -420,11 +537,60 @@ export interface RelationOrderOptions {
   source?: 'target' | 'junction';
 }
 
-type DistinctOnField<Root, Related> =
-  | Extract<keyof Root, string>
+/** Field names of `Data`, or any string when `Data` is not typed. */
+type FieldName<Data> = Extract<keyof Data, string>;
+
+/**
+ * A root field, or a `relation.field` path on a declared to-one relation.
+ * Accepted by `distinctOn()` and `orderBy()`.
+ */
+type FieldPath<Root, Related> =
+  | FieldName<Root>
   | {
-      [Name in Extract<keyof Related, string>]: `${Name}.${Extract<keyof Related[Name], string>}`;
-    }[Extract<keyof Related, string>];
+      [Name in FieldName<Related>]: `${Name}.${FieldName<Related[Name]>}`;
+    }[FieldName<Related>];
+
+/** Fields of the named relation's target, or any string when the target is not typed. */
+type RelatedField<Related, Name> = Name extends keyof Related ? FieldName<Related[Name]> : string;
+
+/** The value type of a related field, for equality comparisons. */
+type RelatedValue<Related, Name, Field> = Name extends keyof Related
+  ? Field extends keyof Related[Name]
+    ? Exclude<Related[Name][Field], undefined>
+    : unknown
+  : unknown;
+
+/** Comparisons accepted by `whereRelated()`; values are always bound parameters. */
+export type RelatedComparison =
+  | '='
+  | '!='
+  | '<>'
+  | '<'
+  | '<='
+  | '>'
+  | '>='
+  | 'LIKE'
+  | 'NOT LIKE'
+  | 'ILIKE'
+  | 'NOT ILIKE'
+  | 'IS'
+  | 'IS NOT';
+
+export type AggregateFunction = 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX';
+
+/** Numeric field names of `Data`, or any string when `Data` is not typed. */
+export type NumericFieldName<Data> = string extends keyof Data
+  ? string
+  : Extract<NumericKeys<Data>, string>;
+
+/** `AVG` and `SUM` take numeric fields; `COUNT`, `MIN` and `MAX` take any field. */
+type AggregateField<Data, Func> = string extends keyof Data
+  ? string
+  : Func extends 'AVG' | 'SUM'
+    ? NumericFieldName<Data>
+    : FieldName<Data>;
+
+type GroupByFields<Data> = FieldName<Data> | readonly FieldName<Data>[];
 
 export interface ModelQueryBuilder<
   TData extends JsonObject,
@@ -444,18 +610,24 @@ export interface ModelQueryBuilder<
     joinSpec: FilterWhereJoinSpec<TRelations>
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   distinctOn(
-    first: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>,
-    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>[]
+    first: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
+    ...rest: FieldPath<SelectableData<TData, TInstance>, TRelationData>[]
   ): this;
   orderBy(
-    field: string,
+    field: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
     direction?: 'ASC' | 'DESC'
+  ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
+  orderByRelation<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<TRelationData, Name>,
+    direction?: 'ASC' | 'DESC',
+    options?: RelationOrderOptions
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   orderByRelation(
     relation: TRelations,
     field: string,
-    direction?: 'ASC' | 'DESC',
-    options?: RelationOrderOptions
+    direction: 'ASC' | 'DESC' | undefined,
+    options: RelationOrderOptions & { source: 'junction' }
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   between(
@@ -468,15 +640,15 @@ export interface ModelQueryBuilder<
     value: unknown
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   groupBy(
-    fields: string | string[]
+    fields: GroupByFields<SelectableData<TData, TInstance>>
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   delete(options?: DeleteOptions): Promise<number>;
   deleteById(id: string, options?: DeleteOptions): Promise<number>;
   count(): Promise<number>;
   average(field: string): Promise<number | null>;
-  aggregateGrouped(
-    func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
-    options?: { aggregateField?: string }
+  aggregateGrouped<Func extends AggregateFunction>(
+    func: Func,
+    options?: { aggregateField?: AggregateField<SelectableData<TData, TInstance>, Func> }
   ): Promise<Map<string, number>>;
   [key: string]: unknown;
 }
@@ -620,6 +792,12 @@ export type SelectableModelData<Model> = SelectableData<
   Model extends { prototype: infer Instance } ? Instance : unknown
 >;
 
+/** A model's persisted and revision fields, without expression fields. */
+export type PersistedSelectableModelData<Model> = PersistedSelectableData<
+  PersistedModelData<Model>,
+  Model extends { prototype: infer Instance } ? Instance : unknown
+>;
+
 /**
  * Query builder with typed predicates, revision guards, and helpers.
  */
@@ -629,11 +807,14 @@ export interface FilterWhereQueryBuilder<
   TInstance extends ModelInstance<TData, TVirtual>,
   TRelations extends string = string,
   TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
   THasRevisions extends boolean = boolean,
 > extends PromiseLike<TInstance[]> {
   and(
-    criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    criteria: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -659,7 +840,10 @@ export interface FilterWhereQueryBuilder<
       ProjectedRelations<TRelationData, Relations>
   >;
   or(
-    criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    criteria: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -728,16 +912,38 @@ export interface FilterWhereQueryBuilder<
     THasRevisions
   >;
   distinctOn(
-    first: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>,
-    ...rest: DistinctOnField<SelectableData<TData, TInstance>, TRelationData>[]
+    first: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
+    ...rest: FieldPath<SelectableData<TData, TInstance>, TRelationData>[]
   ): this;
   revisionPerDocument(
     this: [THasRevisions] extends [false] ? never : this,
     options?: RevisionPerDocumentOptions
   ): this;
+  /**
+   * Order by a root field, or by a `relation.field` path on a declared to-one
+   * relation.
+   */
   orderBy(
-    field: Extract<keyof TData, string> | string,
+    field: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
     direction?: 'ASC' | 'DESC'
+  ): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance,
+    TRelations,
+    TRelationData,
+    TBatchData,
+    THasRevisions
+  >;
+  /**
+   * Order by a field of a relation's target. Fields are typed for declared
+   * to-one relations. Junction columns of a through relation are not typed.
+   */
+  orderByRelation<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<TRelationData, Name>,
+    direction?: 'ASC' | 'DESC',
+    options?: RelationOrderOptions
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -750,8 +956,8 @@ export interface FilterWhereQueryBuilder<
   orderByRelation(
     relation: TRelations,
     field: string,
-    direction?: 'ASC' | 'DESC',
-    options?: RelationOrderOptions
+    direction: 'ASC' | 'DESC' | undefined,
+    options: RelationOrderOptions & { source: 'junction' }
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -803,8 +1009,28 @@ export interface FilterWhereQueryBuilder<
    * automatically selects inline join for one-to-one or batch loader for
    * one-to-many based on the relation's cardinality in the manifest.
    */
-  getJoin(
-    joinSpec: FilterWhereJoinSpec<TRelations, TBatchData>
+  getJoin<const Spec extends FilterWhereJoinSpec<TRelations, TBatchData>>(
+    joinSpec: Spec
+  ): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance & JoinedRelations<Spec, TBatchData, TRelationData>,
+    TRelations,
+    TRelationData,
+    TBatchData,
+    THasRevisions
+  >;
+  /**
+   * Filter on a field of a relation's target. With the default `=`
+   * comparison, the value is typed from that field; `null` matches `IS NULL`.
+   */
+  whereRelated<
+    Name extends TRelations,
+    Field extends RelatedField<BatchRelationData<TBatchData>, Name>,
+  >(
+    relation: Name,
+    field: Field,
+    value: RelatedValue<BatchRelationData<TBatchData>, Name, Field>
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -814,11 +1040,25 @@ export interface FilterWhereQueryBuilder<
     TBatchData,
     THasRevisions
   >;
-  whereRelated(
-    relation: TRelations,
-    field: string,
+  whereRelated<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<BatchRelationData<TBatchData>, Name>,
     value: unknown,
-    operator?: string
+    operator: Exclude<RelatedComparison, 'IS' | 'IS NOT'>
+  ): FilterWhereQueryBuilder<
+    TData,
+    TVirtual,
+    TInstance,
+    TRelations,
+    TRelationData,
+    TBatchData,
+    THasRevisions
+  >;
+  whereRelated<Name extends TRelations>(
+    relation: Name,
+    field: RelatedField<BatchRelationData<TBatchData>, Name>,
+    value: null | boolean,
+    operator: 'IS' | 'IS NOT'
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -830,10 +1070,10 @@ export interface FilterWhereQueryBuilder<
   >;
   whereExists<Target extends { tableName: string }>(
     model: Target,
-    options: ModelCorrelationOptions<Target, SelectableData<TData, TInstance>>
+    options: ModelCorrelationOptions<Target, PersistedSelectableData<TData, TInstance>>
   ): this;
   whereIn(
-    field: Extract<keyof TData, string>,
+    field: Extract<keyof FilterableData<TData, TInstance>, string>,
     values: unknown[],
     options?: { cast?: string }
   ): FilterWhereQueryBuilder<
@@ -857,7 +1097,7 @@ export interface FilterWhereQueryBuilder<
     THasRevisions
   >;
   groupBy(
-    fields: string | string[]
+    fields: GroupByFields<SelectableData<TData, TInstance>>
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -869,13 +1109,30 @@ export interface FilterWhereQueryBuilder<
   >;
   run(): Promise<TInstance[]>;
   first(): Promise<TInstance | null>;
+  /**
+   * Return the statement a terminal method would send, without sending it.
+   * The callback receives a copy of this query; without one, the statement is
+   * the one `run()` would send.
+   */
+  toSQL(execute?: (query: this) => PromiseLike<unknown>): Promise<SqlStatement>;
+  /**
+   * Run `EXPLAIN` on the statement `toSQL()` would return and return the plan.
+   * The callback, if given, selects the terminal method as for `toSQL()`.
+   */
+  explain<Format extends ExplainFormat = 'text'>(
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
+  explain<Format extends ExplainFormat = 'text'>(
+    execute: (query: this) => PromiseLike<unknown>,
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
   withTransaction(transaction: PoolClient): this;
   forUpdate(options?: RowLockOptions): this;
   count(): Promise<number>;
-  average(field: Extract<keyof TData, string>): Promise<number | null>;
-  aggregateGrouped(
-    func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
-    options?: { aggregateField?: string }
+  average(field: NumericFieldName<FilterableData<TData, TInstance>>): Promise<number | null>;
+  aggregateGrouped<Func extends AggregateFunction>(
+    func: Func,
+    options?: { aggregateField?: AggregateField<SelectableData<TData, TInstance>, Func> }
   ): Promise<Map<string, number>>;
   update<const Fields extends readonly Extract<keyof TData, string>[] = readonly []>(
     data: Partial<TData>,
@@ -905,7 +1162,7 @@ export interface ModelConstructor<
   TInstance extends ModelInstance<TData, TVirtual> = ModelInstance<TData, TVirtual>,
   TRelations extends string = string,
   TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
   THasRevisions extends boolean = boolean,
 > {
   new (data?: Partial<TData & TVirtual>): TInstance;
@@ -921,7 +1178,10 @@ export interface ModelConstructor<
   getAll(...ids: string[]): Promise<TInstance[]>;
   getAll(options: ReadOptions, ...ids: string[]): Promise<TInstance[]>;
   filterWhere(
-    criteria: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    criteria: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ): FilterWhereQueryBuilder<
     TData,
     TVirtual,
@@ -938,7 +1198,7 @@ export interface ModelConstructor<
   delete(id: string, options?: DeleteOptions): Promise<boolean>;
 
   orderBy(
-    field: string,
+    field: FieldPath<SelectableData<TData, TInstance>, TRelationData>,
     direction?: 'ASC' | 'DESC'
   ): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
   limit(count: number): ModelQueryBuilder<TData, TVirtual, TInstance, TRelations, TRelationData>;
@@ -972,7 +1232,7 @@ export interface ModelConstructor<
     definition: ModelViewDefinition<TInstance, TView>
   ): void;
 
-  readonly ops: FilterWhereOperators<TData>;
+  readonly ops: FilterWhereOperators<FilterableData<TData, TInstance>>;
   getView<TView extends JsonObject = JsonObject>(
     name: string
   ): ModelViewDefinition<TInstance, TView> | null;
@@ -1003,7 +1263,7 @@ export interface VersionedModelConstructor<
   >,
   TRelations extends string = string,
   TRelationData extends Record<string, JsonObject> = Record<TRelations, JsonObject>,
-  TBatchData extends Record<string, JsonObject> = Record<never, never>,
+  TBatchData extends Record<string, BatchRelation> = Record<never, never>,
 > extends ModelConstructor<
     TData,
     TVirtual,
@@ -1048,5 +1308,7 @@ export interface DataAccessLayer {
   getRegisteredModels(): Map<string, ModelConstructor>;
   getModelRegistry?(): unknown;
   transaction?<T>(callback: (client: PoolClient) => Promise<T>): Promise<T>;
+  /** Tagged template for queries outside the query builder (see `SqlTag`). */
+  readonly sql?: SqlTag;
   pool?: Pool | null;
 }

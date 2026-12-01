@@ -55,7 +55,7 @@ exist; declaring a model does not create them.
 - [Models and bootstrap](docs/models.md) — lifecycle, per-DAL model lookup,
   manifests, methods, typing, cross-model references, logging, and database grants.
 - [Queries and relations](docs/queries.md) — filtering, projections, aggregates,
-  joins, deletion, and loading or writing associations.
+  joins, deletion, loading or writing associations, and when to use SQL instead.
 - [Revisions](docs/revisions.md) — revision history, edit conflicts, and transactions.
 - [Multilingual text](docs/multilingual-text.md) — schemas, language providers,
   escaping, cleanup, and rendering responsibilities.

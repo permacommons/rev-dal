@@ -36,3 +36,15 @@ export function normalizeSortDirection(direction: unknown): SortDirection {
     `QueryBuilder sort direction must be 'ASC' or 'DESC'; received ${JSON.stringify(direction) ?? String(direction)}.`
   );
 }
+
+/**
+ * Check an opt-in list such as `includeSensitive`: an array of field names.
+ * A string would otherwise match by substring through `includes()`.
+ */
+export function fieldNameList(value: unknown, label: string): readonly string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+    throw new TypeError(`${label} must be an array of field names.`);
+  }
+  return value;
+}

@@ -72,6 +72,14 @@ export {
 
 export type { JoinApplyBuilder, JoinOptions, JoinRelationOptions };
 export type { DalDebugLogger, DalLanguageProvider };
-export type { ProjectedQuery, SelectableData } from './lib/model-types.js';
+export type {
+  ExplainFormat,
+  ExplainOptions,
+  ExplainResult,
+  ProjectedQuery,
+  RelatedComparison,
+  SelectableData,
+  SqlStatement,
+} from './lib/model-types.js';
 
 export default createDataAccessLayer;

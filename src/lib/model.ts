@@ -1,6 +1,12 @@
 import isUUID from 'is-uuid';
 import { cloneRowValue } from './clone.js';
 import { convertPostgreSQLError, DocumentNotFound, RevisionConflictError } from './errors.js';
+import {
+  type CompiledExpression,
+  compileExpression,
+  compileRelationAggregate,
+  RelationAggregateType,
+} from './expression.js';
 import type {
   DataAccessLayer,
   DeleteOptions,
@@ -19,6 +25,7 @@ import type {
   SaveOptions,
   UpsertOptions,
 } from './model-types.js';
+import { fieldNameList } from './query/options.js';
 import QueryBuilder from './query-builder.js';
 import type { ModelConstructorLike } from './revision.js';
 import revision from './revision.js';
@@ -239,6 +246,7 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     string,
     ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, JsonObject>
   > = new Map();
+  protected static _expressions: Map<string, CompiledExpression> = new Map();
 
   protected static get runtime(): ModelRuntime<JsonObject, JsonObject> {
     return this as unknown as ModelRuntime<JsonObject, JsonObject>;
@@ -429,6 +437,55 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
    * @param name - Unique view identifier
    * @param definition - View configuration
    */
+  /**
+   * Declare an expression field: a named SQL expression over this model's
+   * columns, evaluated by PostgreSQL wherever a query names it.
+   * @param name - Field name; must not clash with a schema field or relation
+   * @param declaration - Declaration created by `types.expression()`
+   */
+  static defineExpression(name: string, declaration: unknown): void {
+    const runtime = this.runtime;
+    if (Object.hasOwn(runtime.schema, name) || runtime._relations?.has(name)) {
+      throw new TypeError(
+        `Expression field '${name}' on '${runtime.tableName}' clashes with a field or relation.`
+      );
+    }
+    if (!(runtime._expressions instanceof Map)) runtime._expressions = new Map();
+    if (declaration instanceof RelationAggregateType) {
+      if (!runtime._relations?.has(declaration.relation)) {
+        throw new TypeError(
+          `Expression field '${name}' aggregates '${declaration.relation}', which is not a declared relation of '${runtime.tableName}'.`
+        );
+      }
+      runtime._expressions.set(
+        name,
+        compileRelationAggregate(name, declaration, runtime, relation => {
+          const builder = new QueryBuilder(runtime, runtime.dal);
+          const join = builder._getJoinInfo(relation);
+          if (!join) return null;
+          if (join.targetConditionKind === 'custom' || join.junctionConditionKind === 'custom') {
+            throw new TypeError(
+              `Expression field '${name}' cannot aggregate '${relation}', which has a custom join condition.`
+            );
+          }
+          return { ...join, target: builder._getRelatedModel(relation, join) };
+        })
+      );
+      return;
+    }
+    runtime._expressions.set(name, compileExpression(name, declaration, runtime));
+  }
+
+  /**
+   * Retrieve a declared expression field by name.
+   * @param name - Expression field name
+   * @returns The compiled expression, or undefined
+   */
+  static getExpressionField(name: string): CompiledExpression | undefined {
+    const expressions = this.runtime._expressions;
+    return expressions instanceof Map ? expressions.get(name) : undefined;
+  }
+
   static defineView<TView extends JsonObject = JsonObject>(
     name: string,
     definition: ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, TView>
@@ -882,6 +939,7 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
         string,
         ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, JsonObject>
       >();
+      static override _expressions = new Map<string, CompiledExpression>();
       static get tableName() {
         return tableName;
       }
@@ -1031,6 +1089,11 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     data: Partial<TData>,
     options: UpsertOptions<TData>
   ): Promise<ModelInstance<TData, TVirtual>> {
+    options = {
+      ...options,
+      updateSensitive: fieldNameList(options.updateSensitive, 'upsert() updateSensitive'),
+      includeSensitive: fieldNameList(options.includeSensitive, 'upsert() includeSensitive'),
+    } as UpsertOptions<TData>;
     const insert = conflictInsert(this, data, options, 'Upsert', checkField => {
       const { updateFields } = options;
       if (
@@ -2059,6 +2122,7 @@ type RuntimeModel<
     _fieldMappings: Map<string, string>;
     _relations: Map<string, NormalizedRelationConfig>;
     _views: Map<string, ModelViewDefinition<ModelInstance<JsonObject, JsonObject>, JsonObject>>;
+    _expressions: Map<string, CompiledExpression>;
     _revisionHandlers?: RevisionHandlerMap<TInstance>;
   };
 

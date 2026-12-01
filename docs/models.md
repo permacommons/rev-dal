@@ -200,10 +200,10 @@ interface RelationDefinition {
   name: string;                     // Field name on the instance
   targetTable?: string;             // Target table name, OR use target()
   target?: () => unknown;           // Lazy model reference (has tableName)
-  sourceKey?: string;               // Column on this model (default: 'id')
-  targetKey?: string;               // Column on target model (default: 'id')
+  sourceKey?: string;               // Field on this model (default: 'id')
+  targetKey?: string;               // Field on the target model (default: 'id')
   cardinality?: 'one' | 'many';     // Affects join strategy when using `true`
-  hasRevisions?: boolean;           // Apply revision guards to joined records
+  hasRevisions?: boolean;           // Revision guards on the target (default below)
   through?: {                       // For many-to-many via junction table
     table: string;
     sourceForeignKey?: string;
@@ -215,6 +215,27 @@ interface RelationDefinition {
 A `target()` callback can return a handle from `referenceModel()` or
 `defineModel()`. The source manifest can initialize before the target model is
 registered. When supplied, `targetTable` provides the table name directly.
+
+`sourceKey` names a field of this model, or a key of its `camelToSnake`
+mapping, and resolves to that field's column. With a `target()`, `targetKey`
+names a field of the target model, `id` when omitted, and resolves through the
+target's mapping;
+`defineModel()` and `referenceModel()` reject unknown keys at compile time.
+Relations given only `targetTable`, or a `through` junction, are not checked,
+and their `targetKey` is the target's column name.
+
+`hasRevisions` controls whether queries through the relation see only current
+target rows: `_old_rev_of IS NULL` and not deleted. It applies to inline joins,
+`whereRelated()`, `relation.field` paths in `orderBy()` and `distinctOn()`,
+`getJoin()` batch loads, and `loadManyRelated()`.
+
+- A relation declared with `target()` defaults it from the target manifest, so
+  a relation to a revisioned model is guarded unless it sets
+  `hasRevisions: false` to join all revisions.
+- Declaring `hasRevisions: true` for a target manifest without revisions throws
+  when the model initializes.
+- A relation given `targetTable` has no manifest to default from, so it is
+  guarded only when it declares `hasRevisions: true`.
 
 Example with a many-to-many relation:
 
@@ -319,9 +340,58 @@ Conflict values must be non-null. Defaults and validation apply, and
 
 ### Type Inference
 
-Manifests drive all type inference. With TypeScript's `strictNullChecks` enabled,
-required schema fields infer their value type, while optional fields also allow
-`null` and `undefined`. Defaults do not by themselves mark a field as required.
+Manifests drive all type inference. With TypeScript's `strictNullChecks`
+enabled, a field's type depends on how it is declared:
+
+| Declaration | Read (instances, projections, `returning`) | Create and update data |
+| --- | --- | --- |
+| `types.date()` | `Date \| null \| undefined` | optional, may be `null` |
+| `types.date().required()` | `Date` | must not be `null` |
+| `types.date().notNull()` | `Date` | optional, must not be `null` |
+| `id` (any type) | always present | optional, must not be `null` |
+
+Use `notNull()` for columns that are `NOT NULL` in the database but may be
+omitted on create, because a `default()` or a database default fills them:
+
+```ts
+schema: {
+  id: types.string().uuid(4), // UUID PRIMARY KEY DEFAULT gen_random_uuid()
+  availableAt: types.date().notNull().default(() => new Date()),
+  createdAt: types.date().notNull(), // NOT NULL DEFAULT NOW()
+},
+```
+
+`notNull()` is a declaration about the table, like `hasRevisions`; it does not
+add a database constraint. Validation rejects `null` for such fields, and
+`create()` and `save()` return the values the database filled in. A
+`default()` alone does not make a field present on reads, since an explicit
+`null` or a row written by SQL can still store `NULL`. rev-dal treats `id` as
+the primary key, so every row read back has one. An unsaved instance from
+`new Model(data)` has no database-filled values, such as a generated `id` or
+`createdAt`, until it is saved.
+
+`types.string().enum(values)` restricts a field to the listed values at
+runtime. Pass the values as a literal tuple to narrow the field's type to their
+union, which then applies to instances, `filterWhere()` literals and operators,
+projections, defaults, and create, update and `returning` data:
+
+```ts
+const jobStatuses = ['pending', 'processing', 'processed', 'failed'] as const;
+
+schema: {
+  status: types.string().enum(jobStatuses).required(),
+  // status: 'pending' | 'processing' | 'processed' | 'failed'
+},
+```
+
+Without `as const`, or with a single value (`enum('value')`), the field stays
+typed as `string`.
+
+Fields in a manifest's `expressions` section are SQL expressions evaluated by
+PostgreSQL, typed by their declaration and present only in query results that
+name them; see [Expression fields](queries.md#expression-fields). Virtual
+fields, declared with `types.virtual()`, are computed in JavaScript when an
+instance is created or saved and cannot be used in queries.
 
 The following helpers derive model types from manifests:
 
@@ -398,6 +468,8 @@ const reviews = await Review.filterWhere({ thingID: thing.id }).run();
 
 The manifest exports a typed reference function that returns a lazy proxy. The actual model is resolved at runtime after bootstrap completes.
 
+Relations may target each other in both directions, for example a thread's `comments` and a comment's `thread`, with each reference function returning its `ManifestModel` type. Both relations keep their target's field types for joins, `whereRelated()` and relation aggregates.
+
 ### What Goes Where?
 
 **Manifests** (`models/manifests/`) contain:
@@ -419,7 +491,53 @@ The manifest exports a typed reference function that returns a lazy proxy. The a
 ## Debug Logger
 
 `setDebugLogger` wires DAL logs into your app's logging system. The logger must
-expose `db` and `error` functions; any additional arguments are ignored.
+expose `db` and `error` functions and may expose `sql`. For example, with the
+`debug` package:
+
+```ts
+import createDebug from 'debug';
+import { setDebugLogger } from 'rev-dal';
+
+setDebugLogger({
+  db: createDebug('app:db'),
+  error: createDebug('app:error'),
+  sql: createDebug('app:db:sql'),
+});
+```
+
+- **`db`** receives connection and migration messages and one short line per
+  successful statement: its duration and the first 100 characters of its text.
+- **`sql`** receives the full text of each successful statement and a
+  description of its parameters, such as `2 (string, date)`. rev-dal formats
+  these messages only when `sql` is present and, if it has an `enabled`
+  property as `debug` loggers do, when that is true. Leaving it out, or
+  disabled, costs nothing.
+- **`error`** receives a failed statement's error, full text and parameter
+  description.
+
+Parameter values are never logged on any channel, since they can include
+password hashes, tokens and personal data.
+
+Statements sent by a query builder call are prefixed with a label naming the
+model and method, and an ID shared by every statement of that call:
+
+```
+[notifications.chronologicalFeed #4f] Query executed in 2ms: SELECT ...
+```
+
+One call can send several statements: internal checks, the main statement, and
+batch relation loads. Matching IDs group them even when concurrent requests
+interleave. The ID is unique within the process; it is not meant to correlate
+across processes. Labels cover the `filterWhere()` terminal methods (`run()`,
+awaiting the query, `first()`, `count()`, `average()`, `aggregateGrouped()`,
+`increment()`, `decrement()`, `update()`, `delete()`, `deleteById()`,
+`chronologicalFeed()`, `sample()`) and projections from `select()` and
+`selectRelated()`, and [`dal.sql`](queries.md#when-to-use-sql) queries, labeled
+`sql` or `sql.<name>` with `label(name)`. Statements run through `dal.query()`
+directly, or sent directly by model methods such as `get()` and `save()`, are
+not labeled.
+Revision helpers that query through `filterWhere()` carry the label of the
+builder method they use, such as `pages.first`.
 
 ## SQL Grants Script
 

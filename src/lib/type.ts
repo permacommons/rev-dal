@@ -1,4 +1,5 @@
 import { ValidationError } from './errors.js';
+import { type ExpressionBuilder, ExpressionType, RelationAggregateType } from './expression.js';
 
 export type ValidatorFunction<TValue> = (value: TValue) => boolean | void;
 
@@ -14,6 +15,11 @@ export type InferFieldValue<Field extends SchemaFieldLike> = Field extends {
   ? TValue
   : never;
 
+/** Marks a schema field whose column is declared `NOT NULL`; see `notNull()`. */
+export interface NotNullField {
+  readonly isNotNull: true;
+}
+
 /**
  * Base type class used for declarative schema definitions.
  */
@@ -25,6 +31,7 @@ export class Type<TBase, TRequired extends boolean = false> {
   hasDefault: boolean;
   isSensitive: boolean;
   isVirtual: boolean;
+  isNotNull: boolean;
 
   constructor(options: Record<string, unknown> = {}) {
     this.options = options;
@@ -34,6 +41,7 @@ export class Type<TBase, TRequired extends boolean = false> {
     this.hasDefault = false;
     this.isSensitive = false;
     this.isVirtual = false;
+    this.isNotNull = false;
   }
 
   /**
@@ -55,6 +63,16 @@ export class Type<TBase, TRequired extends boolean = false> {
   }
 
   /**
+   * Declare that the database column is `NOT NULL`. The field may still be
+   * omitted on create, for a `default()` or a database default to fill, but
+   * it is never null: reads type it as present and validation rejects `null`.
+   */
+  notNull(): this & NotNullField {
+    this.isNotNull = true;
+    return this as this & NotNullField;
+  }
+
+  /**
    * Configure a default value (or factory) for the field.
    */
   default(value: TypeOutput<TBase, TRequired> | (() => TypeOutput<TBase, TRequired>)): this {
@@ -69,6 +87,16 @@ export class Type<TBase, TRequired extends boolean = false> {
   sensitive(isSensitive = true): this {
     this.isSensitive = isSensitive;
     return this;
+  }
+
+  /** Reject a missing value for required fields and `null` for not-null fields. */
+  protected assertPresent(value: unknown, fieldName: string): void {
+    if (this._required && (value === null || value === undefined)) {
+      throw new ValidationError(`${fieldName} is required`);
+    }
+    if (this.isNotNull && value === null) {
+      throw new ValidationError(`${fieldName} cannot be null`);
+    }
   }
 
   protected runValidators(value: TBase, fieldName: string): void {
@@ -92,9 +120,7 @@ export class Type<TBase, TRequired extends boolean = false> {
    * Validate the supplied value and return the normalized result.
    */
   validate(value: unknown, fieldName = 'field'): TypeOutput<TBase, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<TBase, TRequired>;
@@ -123,7 +149,24 @@ export class Type<TBase, TRequired extends boolean = false> {
 /**
  * String type definition with common helpers.
  */
-export class StringType<TRequired extends boolean = false> extends Type<string, TRequired> {
+/**
+ * The value type of `enum(values)`: the union of the values when they are a
+ * literal tuple (`as const`), otherwise the current value type. Arrays whose
+ * elements happen to have literal types do not narrow the field.
+ */
+type EnumValue<
+  Values extends readonly string[],
+  Current extends string,
+> = number extends Values['length']
+  ? Current
+  : string extends Values[number]
+    ? Current
+    : Values[number];
+
+export class StringType<
+  TRequired extends boolean = false,
+  TValue extends string = string,
+> extends Type<TValue, TRequired> {
   maxLength: number | null;
   minLength: number | null;
   enumValues: string[] | null;
@@ -145,8 +188,17 @@ export class StringType<TRequired extends boolean = false> extends Type<string, 
     return this;
   }
 
-  enum(values: string | string[]): this {
-    this.enumValues = Array.isArray(values) ? values : [values];
+  /**
+   * Restrict the field to the given values. With a literal tuple
+   * (`['a', 'b'] as const`), the field's type narrows to their union.
+   */
+  enum<Values extends readonly string[]>(
+    values: Values
+  ): StringType<TRequired, EnumValue<Values, TValue>> &
+    (this extends NotNullField ? NotNullField : unknown);
+  enum(value: string): this;
+  enum(values: string | readonly string[]): unknown {
+    this.enumValues = typeof values === 'string' ? [values] : [...values];
     return this;
   }
 
@@ -179,18 +231,16 @@ export class StringType<TRequired extends boolean = false> extends Type<string, 
     return this;
   }
 
-  override required<T extends boolean = true>(isRequired = true as T): StringType<T> {
+  override required<T extends boolean = true>(isRequired = true as T): StringType<T, TValue> {
     super.required(isRequired);
-    return this as unknown as StringType<T>;
+    return this as unknown as StringType<T, TValue>;
   }
 
-  override validate(value: unknown, fieldName = 'field'): TypeOutput<string, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+  override validate(value: unknown, fieldName = 'field'): TypeOutput<TValue, TRequired> {
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
-      return value as TypeOutput<string, TRequired>;
+      return value as TypeOutput<TValue, TRequired>;
     }
 
     if (typeof value !== 'string') {
@@ -209,8 +259,8 @@ export class StringType<TRequired extends boolean = false> extends Type<string, 
       throw new ValidationError(`${fieldName} must be one of: ${this.enumValues.join(', ')}`);
     }
 
-    this.runValidators(value, fieldName);
-    return value as TypeOutput<string, TRequired>;
+    this.runValidators(value as TValue, fieldName);
+    return value as TypeOutput<TValue, TRequired>;
   }
 }
 
@@ -250,9 +300,7 @@ export class NumberType<TRequired extends boolean = false> extends Type<number, 
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<number, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<number, TRequired>;
@@ -289,9 +337,7 @@ export class BooleanType<TRequired extends boolean = false> extends Type<boolean
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<boolean, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<boolean, TRequired>;
@@ -316,9 +362,7 @@ export class DateType<TRequired extends boolean = false> extends Type<Date, TReq
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<Date, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<Date, TRequired>;
@@ -366,9 +410,7 @@ export class ArrayType<
     value: unknown,
     fieldName = 'field'
   ): TypeOutput<Array<InferFieldValue<TElementField>>, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<Array<InferFieldValue<TElementField>>, TRequired>;
@@ -412,9 +454,7 @@ export class ObjectType<TValue = unknown, TRequired extends boolean = false> ext
     value: unknown,
     fieldName = 'field'
   ): TypeOutput<Record<string, TValue>, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<Record<string, TValue>, TRequired>;
@@ -430,7 +470,9 @@ export class ObjectType<TValue = unknown, TRequired extends boolean = false> ext
 }
 
 /**
- * Virtual/computed field type definition.
+ * Virtual field type definition. Virtual fields are not stored; their values
+ * are computed in JavaScript by their `default()` function when an instance is
+ * created or saved.
  */
 export class VirtualType<TValue = unknown, TRequired extends boolean = false> extends Type<
   TValue,
@@ -453,9 +495,7 @@ export class VirtualType<TValue = unknown, TRequired extends boolean = false> ex
   }
 
   override validate(value: unknown, fieldName = 'field'): TypeOutput<TValue, TRequired> {
-    if (this._required && (value === null || value === undefined)) {
-      throw new ValidationError(`${fieldName} is required`);
-    }
+    this.assertPresent(value, fieldName);
 
     if (value === null || value === undefined) {
       return value as TypeOutput<TValue, TRequired>;
@@ -479,6 +519,38 @@ const types = {
   object: (options?: Record<string, unknown>) => new ObjectType(options),
   virtual: <TValue = unknown>(options?: Record<string, unknown>) =>
     new VirtualType<TValue>(options),
+  /**
+   * Declare an expression field for a manifest's `expressions` section: SQL
+   * evaluated by PostgreSQL, built from `sql` text and `col()` references.
+   * The type argument is the value the expression produces.
+   */
+  expression: <TValue>(build: ExpressionBuilder) => new ExpressionType<TValue>(build),
+  /**
+   * Declare an expression field counting each row's related rows through a
+   * to-many relation, with the target's revision guards applied.
+   */
+  count: <const Relation extends string>(relation: Relation) =>
+    new RelationAggregateType('COUNT', relation, undefined),
+  /** Declare an expression field with the smallest value of a related field. */
+  min: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('MIN', relation, field),
+  /** Declare an expression field with the largest value of a related field. */
+  max: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('MAX', relation, field),
+  /** Declare an expression field summing a numeric related field. */
+  sum: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('SUM', relation, field),
+  /** Declare an expression field averaging a numeric related field. */
+  avg: <const Relation extends string, const Field extends string>(
+    relation: Relation,
+    field: Field
+  ) => new RelationAggregateType('AVG', relation, field),
 
   // Compatibility alias for unconstrained fields.
   any: (options?: Record<string, unknown>) => new Type<unknown>(options),

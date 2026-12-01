@@ -43,7 +43,7 @@
     "lint:fix": "biome check --write .",
     "prepare": "npm run build",
     "test": "node --import tsx --test --test-concurrency=1 test/**/*.test.ts",
-    "test:types": "tsc -p tsconfig.type-tests.json --noEmit",
+    "test:types": "tsc -p tsconfig.type-tests.json --noEmit && tsc -p tsconfig.type-tests.nonstrict.json",
     "test:release": "node --test scripts/release.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

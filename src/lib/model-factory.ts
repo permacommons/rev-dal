@@ -36,7 +36,7 @@ function safeGetModel<
   }
 
   try {
-    const model = dal.getModel<TData, TVirtual>(key) as ModelConstructor<
+    const model = dal.getModel<TData, TVirtual>(key) as unknown as ModelConstructor<
       TData,
       TVirtual,
       TInstance
@@ -92,7 +92,7 @@ export function getOrCreateModel<
   const model = dal.createModel<TData, TVirtual>(tableName, schema, {
     ...modelOptions,
     registryKey,
-  }) as ModelConstructor<TData, TVirtual, TInstance>;
+  }) as unknown as ModelConstructor<TData, TVirtual, TInstance>;
 
   return { model, isNew: true };
 }

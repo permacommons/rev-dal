@@ -1,3 +1,4 @@
+import { ExpressionReference } from '../expression.js';
 import type { JsonObject } from '../model-types.js';
 import type { QueryBuilder } from '../query-builder.js';
 import { columnReference, renderParameterCast } from '../sql-identifiers.js';
@@ -66,7 +67,7 @@ export interface PredicateOptions extends JsonObject {
  */
 export function createPredicate(
   builder: Pick<QueryBuilder, '_splitFieldReference' | '_resolvePredicateColumn'>,
-  field: string | number | symbol,
+  field: string | number | symbol | ExpressionReference,
   operator: string,
   value: unknown,
   options: PredicateOptions = {}
@@ -80,9 +81,17 @@ export function createPredicate(
     }
   }
 
-  const { table: explicitTable, column } = builder._splitFieldReference(field);
-  const tableReference = options.table || explicitTable || null;
-  const resolvedColumn = builder._resolvePredicateColumn(tableReference, column);
+  // An expression field renders its own qualified columns.
+  const { table: explicitTable, column } =
+    field instanceof ExpressionReference
+      ? { table: null, column: field }
+      : builder._splitFieldReference(field);
+  const tableReference =
+    field instanceof ExpressionReference ? null : options.table || explicitTable || null;
+  const resolvedColumn =
+    field instanceof ExpressionReference
+      ? field
+      : builder._resolvePredicateColumn(tableReference, column);
 
   const predicate: BasicPredicate = {
     type: 'basic',
@@ -248,6 +257,9 @@ export function renderBasicPredicate(
 
 export function qualifyColumn(predicate, context) {
   const { column } = predicate;
+  if (column instanceof ExpressionReference) {
+    return column.render(context.defaultTable);
+  }
   if (!column || typeof column !== 'string') {
     return column;
   }

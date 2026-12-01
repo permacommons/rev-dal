@@ -13,6 +13,7 @@ Every manifest-based model ships a typed query entry point:
   - Automatic revision guards (`_old_rev_of IS NULL`, `_rev_deleted = false`) with opt-outs (`includeDeleted()`, `includeStale()`).
   - Revision history helpers: `getAllRevisions(documentId)` returns all revisions (current + archived), `getRevisionByRevId(revId, documentId)` finds a specific revision.
   - Fluent chaining (`and`, `or`, `revisionData`, `orderBy`, `orderByRelation`, `limit`, `offset`, `getJoin`, `whereRelated`, `whereIn`, `chronologicalFeed`, `delete`, `count`, `average`, `groupBy`, `aggregateGrouped`).
+  - [`toSQL()`](#inspecting-generated-sql) returns the statement a query would send, without sending it, and `explain()` returns its plan.
   - Promise-like behaviour so `await Model.filterWhere({ ... })` works without `.run()`.
   - Input safety: `limit`/`offset` accept only non-negative integers and sort directions only `ASC`/`DESC` (case-insensitive); anything else throws a `TypeError`. An empty `whereIn(field, [])` or `ops.containsAny([])` matches no rows rather than dropping the filter.
 
@@ -22,7 +23,7 @@ Example:
 const { containsAll, neq } = Thing.ops;
 const things = await Thing.filterWhere({ urls: containsAll(targetUrls) })
   .and({ createdBy: neq(blockedUserId) })
-  .orderBy('created_on', 'DESC')
+  .orderBy('createdOn', 'DESC')
   .limit(25)
   .run();
 
@@ -60,6 +61,134 @@ const specificRevision = await WikiPage.filterWhere({})
   .getRevisionByRevId(revId, page.id)
   .first();
 ```
+
+### Field names
+
+Builder methods take model field names, never database column names or SQL.
+Each name is checked against the manifest in TypeScript and again at runtime,
+where anything else throws a `TypeError` before a statement is built:
+
+- `filterWhere()`, `and()`, `or()`, `whereIn()`, `orderBy()`, `distinctOn()`,
+  `groupBy()`, `average()`, `aggregateGrouped()`'s `aggregateField`, counters,
+  and `chronologicalFeed()` accept persisted schema fields, and revision fields
+  such as `_revDate` on revisioned models. All but counters and
+  `chronologicalFeed()` also accept [expression fields](#expression-fields).
+  `AVG` and `SUM` require a numeric field.
+- `orderBy()` and `distinctOn()` also accept `relation.field` paths on declared
+  to-one relations. A dotted name always names a relation, even one named after
+  the root table. `groupBy()` does not accept paths.
+- `whereRelated(relation, field, value, operator?)` and
+  `orderByRelation(relation, field)` accept persisted fields of the relation's
+  target. With the default `=` comparison, `whereRelated()`'s value has that
+  field's type, and `null` matches rows where the field is null. The operator
+  must be one of `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`,
+  `ILIKE`, `NOT ILIKE`, `IS` or `IS NOT`; the value is always a bound
+  parameter.
+- A through relation's `orderByRelation()` orders by a junction column, which
+  the manifest does not describe. Name it like a field (`joinedOn` for
+  `joined_on`) or as the column; it must be a plain identifier. For a through
+  relation declared with `cardinality: 'one'`, pass `{ source: 'junction' }`.
+- `id` is accepted even when the manifest does not declare it, since rev-dal
+  treats it as the primary key.
+- A relation to a table without a registered model has no schema to check.
+  `whereRelated()` and `orderByRelation()` accept a plain column name for it,
+  converted from camelCase like junction columns.
+
+Unknown relations throw rather than being ignored. Queries that need a column
+outside the manifest, or an expression, belong in
+[SQL](#when-to-use-sql).
+
+### Expression fields
+
+An expression field is a SQL expression over a model's own columns, declared
+once under a name in the manifest's `expressions` section and used by that
+name in queries:
+
+```ts
+const userManifest = {
+  tableName: 'users',
+  hasRevisions: false,
+  schema: {
+    id: types.string().uuid(4),
+    username: types.string().required(),
+    properties: types.object(),
+  },
+  expressions: {
+    usernameLength: types.expression<number>(({ sql, col }) => sql`length(${col('username')})`),
+    wikidataId: types.expression<string | null>(
+      ({ sql, col }) => sql`${col('properties')}->>'wikidata'`
+    ),
+  },
+} as const satisfies ModelManifest;
+
+await User.filterWhere({ username: User.ops.like(pattern) })
+  .orderBy('usernameLength')
+  .orderBy('username');
+await WikiPage.filterWhere({ wikidataId: null }).select('slug', 'title', 'wikidataId');
+```
+
+PostgreSQL evaluates an expression field wherever a query names it: in
+`filterWhere()` literals and operators, `whereIn()`, `orderBy()`,
+`distinctOn()`, `groupBy()`, `average()` and `aggregateGrouped()`, `select()`
+and `selectRelated()`, `relation.field` paths, `whereRelated()`,
+`orderByRelation()`, and a batch join's `fields`. The type argument of
+`types.expression<T>()` is the field's type in all of them. This is the
+difference from [virtual fields](models.md#type-inference), which JavaScript
+computes after a row is loaded and which queries cannot use.
+
+- **Only when named.** Instances loaded without a projection do not include
+  expression fields; select them with `select()` or `selectRelated()`.
+- **Read-only.** Create and update data, counters and `returning` lists reject
+  expression fields.
+- **Columns through `col()` only.** `col()` names a persisted schema field of
+  the same model and renders its column qualified for wherever the query uses
+  the expression, including joined relations. The `sql` tag accepts only
+  `col()` references as interpolations; write constants in the SQL text.
+  Naming one of the model's columns directly in the text throws, since only
+  `col()` lets rev-dal qualify the column and know whether it is sensitive.
+  An expression cannot reference another expression field.
+- **No query-time values.** The text cannot contain `$n` placeholders. An
+  expression that needs a value chosen at query time belongs in
+  [SQL](#when-to-use-sql).
+- **Sensitive by inheritance.** An expression referencing a sensitive field
+  requires `includeSensitive()` (or a relation's `includeSensitive`) to be
+  selected, and batch joins do not load it. Filtering and ordering by it are
+  allowed, as for sensitive fields.
+
+Declarations are checked when the model initializes: unknown or virtual
+fields in `col()`, columns named directly, placeholders, other interpolations
+and names that clash with a schema field or relation throw. `toSQL()` shows each expression where it is
+used, wrapped in parentheses.
+
+#### Relation aggregates
+
+An expression field can also aggregate each row's related rows through a
+declared to-many relation:
+
+```ts
+expressions: {
+  commentCount: types.count('comments'),             // number
+  lastCommentAt: types.max('comments', 'createdAt'), // Date | null
+  firstCommentAt: types.min('comments', 'createdAt'),
+  totalScore: types.sum('comments', 'score'),        // number | null
+  averageScore: types.avg('comments', 'score'),
+},
+
+await Thread.filterWhere({ category })
+  .orderBy('lastCommentAt', 'DESC')
+  .limit(20)
+  .select('id', 'title', 'commentCount', 'lastCommentAt');
+```
+
+Each aggregate is a correlated subquery in the same statement, so it composes
+like any expression field. The target's revision guards apply inside it.
+A parent without related rows gets `0` for `count()` and `null` otherwise.
+`count()` returns a number, `sum()` and `avg()` numbers or `null`, and `min()`
+and `max()` the related field's type or `null`. The aggregated field may be a
+persisted or expression field of the target; an aggregate over a sensitive
+field is sensitive. Through relations are supported; relations with a custom
+join condition are not. The relation and field are checked in the types and
+when the aggregate is first used.
 
 ### Selecting fields without loading models
 
@@ -202,8 +331,7 @@ in `distinctOn()`. Use the same path in `orderBy()` or pass the relation and
 field separately to `orderByRelation()`. For a through relation,
 `orderByRelation()` defaults to the junction column. Pass
 `{ source: 'target' }` as the fourth argument to order by a modeled field on
-the to-one target. This also works when the relation name matches the root
-table name and `orderBy('table.field')` refers to the root. The left join gives
+the to-one target. The left join gives
 missing relations a null grouping key. You can add a `whereRelated()` filter
 on the same relation before or after grouping.
 For revision history across documents, see
@@ -342,11 +470,120 @@ things.forEach(thing => {
 
 Supports `COUNT`, `AVG`, `SUM`, `MIN`, `MAX`. Returns `Map<string, number>` keyed by the first `groupBy` field. For aggregates other than COUNT, specify `aggregateField` option.
 
+Relation filters such as `whereRelated()` join their relation into the
+aggregate query. A join to a to-many relation would repeat rows and skew the
+results, so `average()` and `aggregateGrouped()` reject it; filter such
+relations with `whereExists()` instead.
+
+Grouping keys and aggregated values are returned to the caller, so a sensitive
+field or expression used as either requires `includeSensitive()`, as for
+`select()`. The same applies to `average()`. Filtering and ordering by
+sensitive fields need no opt-in.
+
+### Inspecting generated SQL
+
+`toSQL()` returns the statement a query would send, as `{ text, params }`,
+without sending it. Without an argument it describes `run()`. To describe
+another terminal method, pass a callback that calls it on the query it
+receives and returns its result:
+
+```ts
+const query = ForumComment.filterWhere({})
+  .whereRelated('thread', 'attachedType', null)
+  .distinctOn('thread.category')
+  .orderBy('thread.category')
+  .orderBy('createdAt', 'DESC');
+
+const { text, params } = await query.toSQL();
+await query.toSQL(q => q.count());
+await query.toSQL(q => q.selectRelated({ fields: ['id'], relations: { thread: { fields: ['title'] } } }));
+await Job.filterWhere({ status: 'pending' }).toSQL(q => q.update({ status: 'claimed' }));
+```
+
+The callback receives a copy, so `toSQL()` leaves the original query
+unchanged. The returned text is exactly what execution sends, including
+revision guards, joins, `DISTINCT ON`, locking clauses, and the extra row a
+chronological feed requests to detect another page. It works for row queries
+and projections, aggregates, filtered updates, counters, deletes, and feeds.
+
+What `toSQL()` does not cover:
+
+- **Database checks.** Execution queries the database before some statements:
+  a composite feed checks its tie-breaker's column type, a limited filtered
+  update checks the table's key, and a locking read checks that its
+  transaction is active. `toSQL()` skips these checks, so it needs no
+  connection. A locking read still requires `withTransaction()`.
+- **Batch relation loads.** Relations loaded with `getJoin({ relation: {} })`
+  run in separate statements that depend on the root query's results. Only the
+  root statement is returned.
+
+Validation errors that execution raises before sending a statement, such as an
+inline join in a composite feed or an offset in a filtered update, are raised
+by `toSQL()` too. A terminal method that sends no statement, such as a feed
+with `limit: 0`, makes `toSQL()` throw.
+
+`params` holds the actual bound values. Treat it like the data it contains
+before logging it.
+
+`explain()` runs PostgreSQL's `EXPLAIN` on the statement `toSQL()` would
+return and returns the plan, so you can check index use without copying SQL
+out. It takes the same optional callback, followed by options:
+
+```ts
+const plan = await query.explain();                                  // text plan
+const [json] = await query.explain({ format: 'json' });              // PostgreSQL's JSON plan
+await query.explain(q => q.count(), { analyze: true });              // executes the count
+await Job.filterWhere({ status: 'pending' }).orderBy('availableAt').limit(10)
+  .explain(q => q.update({ status: 'claimed' }), { analyze: true }); // rolled back
+```
+
+The plan runs on the query's transaction client, if it has one, and is
+returned rather than logged. Like `toSQL()`, it covers the root statement
+only, not batch relation loads.
+
+`analyze: true` executes the statement to report actual times and row counts.
+For filtered updates, counters, deletes, claims, and locking reads, rev-dal
+runs the statement inside a savepoint and rolls back to it afterwards: within
+the query's transaction when it has one, otherwise within a new transaction.
+Rolling back undoes the rows written and releases the locks taken, but not
+effects outside the transaction, such as sequence values the statement
+consumed. Analyzed writes on the same transaction client run one at a time.
+Do not send other statements on that client while one runs: the rollback
+would undo them too.
+Analyzing a read executes it normally.
+
 ## Batch Loading Relations
 
 The DAL provides `Model.loadManyRelated()` for efficiently loading direct relations
 and many-to-many associations through junction tables. This is especially useful
 when hydrating lists of records with their related data (the "N+1 query" problem).
+
+### Loading relations with getJoin()
+
+`getJoin({ relation: true })` joins a to-one relation inline and batch-loads a
+to-many relation; `getJoin({ relation: {} })` always batch-loads it. Either way,
+a to-one relation is its target model instance or `null`, and a to-many
+relation is an array of instances. For relations declared with a typed
+`target()`, the returned instances' types include these properties.
+
+Pass `fields` to batch-load only some of the target's fields:
+
+```typescript
+const page = await Notification.filterWhere({ userId })
+  .getJoin({ actor: { fields: ['displayName'] } })
+  .chronologicalFeed({ cursorField: 'createdAt', tieBreaker: 'id', limit: 20 });
+
+page.rows[0].actor; // Readonly<{ id: string; displayName: string }> | null
+```
+
+The relation is then a plain read-only row of the listed fields and the target
+field the relation joins on, not a model instance. Fields must be persisted or
+expression fields and not sensitive, and the field the relation joins on must
+not be sensitive either. The list is read when `getJoin()` is called. A query
+loads each relation in one shape, so a later `getJoin()` cannot switch a
+relation between instances and `fields`. `fields` composes with an `_apply` callback's filters, ordering
+and limit, but not with `without()`. Revision guards on the target still
+apply, and feed cursors and pagination are unaffected.
 
 ### Filtering relation history
 
@@ -354,7 +591,8 @@ In a `getJoin()` relation's `_apply` callback, use `filterWhere()` for
 persisted fields and `revisionData()` for revision metadata. The callback's
 `ops` provides the same comparison operators as a root query. Declare a typed
 relation target in the manifest to check field names and predicate values.
-Declare `hasRevisions: true` on revisioned relations. `includeStale()` includes
+Relations to revisioned targets apply revision guards (see
+[Relation Definition](models.md#relation-definition)). `includeStale()` includes
 archived rows and `includeDeleted()` includes deleted rows. Each option
 controls its own guard.
 
@@ -450,7 +688,8 @@ The relation must be defined in your model's manifest with a target model regist
 on the DAL. For many-to-many relations, provide a `through` object specifying the
 junction table and its `sourceForeignKey` and `targetForeignKey` columns. For direct
 relations, `targetKey` identifies the target field matched against the supplied
-source values. Set `hasRevisions` for revision-aware filtering in either case.
+source values. Revision guards follow the relation's `hasRevisions` setting, as
+described in [Relation Definition](models.md#relation-definition).
 
 For example, a user's direct `posts` relation can use `sourceKey: 'id'` and
 `targetKey: 'authorID'`. Calling `User.loadManyRelated('posts', userIds)` returns
@@ -485,7 +724,7 @@ const reviewManifest = {
 
 - **Empty input**: Returns empty `Map` when given `[]`
 - **No matches**: Returns empty `Map` when no associations exist
-- **Deleted records**: Automatically excludes soft-deleted related records when `hasRevisions: true`
+- **Deleted records**: Excludes archived and deleted related records when the relation applies revision guards
 - **Sensitive fields**: Excluded from loaded records, as with inline joins
 - **Type safety**: Results are typed as `Map<string, ModelInstance<JsonObject, JsonObject>[]>`, requiring a cast to the specific target type when needed
 
@@ -628,3 +867,79 @@ async addFilesByIDsAndSave(this: ThingInstance, fileIDs: string[]): Promise<Thin
   return this;
 }
 ```
+
+## When to use SQL
+
+rev-dal's query builder covers queries rooted in one model: filters and
+operators, declared relations, ordering, grouping and aggregates, pagination,
+chronological feeds, row locking, and filtered updates and deletes. The
+builder applies revision guards, keeps sensitive fields out of results unless
+requested, types its results from the manifest, and rejects combinations it
+cannot run correctly. Write queries with the builder whenever it can express
+them.
+
+Write queries that combine tables in ways the builder does not model with
+`dal.sql`:
+
+- `UNION`s across models
+- `LATERAL` joins and scalar subqueries over several tables
+- recursive CTEs
+- expressions that need a value chosen at query time
+- one-off reports and maintenance statements
+
+`dal.sql` is a tagged template. Every interpolated value is bound as a `$n`
+parameter, so values never become SQL text. Table and column names come from
+models through `dal.sql.table(model, alias)`, which takes a handle, manifest,
+constructor or table name:
+
+```typescript
+const t = dal.sql.table(ForumThread, 't');
+const c = dal.sql.table(ForumComment, 'c');
+const rows = await dal.sql<{ id: string; comments: number }>`
+  SELECT ${t.col('id')} AS id, COUNT(${c.col('id')})::int AS comments
+  FROM ${t} LEFT JOIN ${c} ON ${c.col('threadId')} = ${t.col('id')} AND ${c.current()}
+  WHERE ${t.current()} AND ${t.col('category')} = ${category}
+  GROUP BY 1
+  ORDER BY ${t.col('title')} = ${preferredTitle} DESC, 2 DESC`;
+```
+
+- `${t}` renders the model's table (with any schema namespace) and its alias.
+- `t.col(field)` renders a persisted or [expression field](#expression-fields)
+  qualified with the alias; in TypeScript, `field` is checked against the
+  model. Naming a sensitive field selects it, so name only what the query
+  needs.
+- `t.current()` renders the revision guard for current, non-deleted rows of a
+  revisioned model. rev-dal adds no guards on its own here.
+- `t.columns()` renders the model's non-sensitive persisted columns, so rows
+  can be passed to `Model.createFromRow()` to get instances.
+- The row type argument is an assertion, not a check.
+
+A `dal.sql` query is sent when awaited or when `run()` or `first()` is called.
+`toSQL()` returns its statement, `withTransaction(client)` runs it on a
+transaction client, and `label(name)` labels its log lines `[sql.name #id]`
+(default `sql`) on the same [debug channels](models.md#debug-logger) as
+builder queries.
+
+`dal.query(text, params)` remains available and runs a statement exactly as
+written, without a call label. Unlike `dal.sql`, it leaves names, value
+binding and revision guards entirely to the caller:
+
+- **Revision guards.** Add `_old_rev_of IS NULL AND _rev_deleted = false` for
+  each revisioned table whose current rows you want.
+- **Sensitive fields.** Select columns explicitly rather than `*` from tables
+  with sensitive fields.
+- **Names.** Use database column names, not manifest field names. A model's
+  `tableName` gives its table.
+- **Values.** Pass every value as a `$n` parameter; never interpolate it into
+  the text.
+- **Result types.** The `TRecord` type parameter is an assertion, not a
+  check. To get model instances from full rows, pass each row to the model's
+  `createFromRow()`.
+
+Builder methods do not accept SQL fragments. An expression with domain
+meaning that several queries need, such as a JSON key or a computed length,
+can be declared once as an [expression field](#expression-fields) and used by
+name. A query that needs any other expression, or a value chosen at query time
+inside one, is written entirely in SQL, so that SQL text stays in places where
+it is expected and reviewed. To propose a builder feature
+instead, see [Proposing query features](../CONTRIBUTING.md#proposing-query-features).

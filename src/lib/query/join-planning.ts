@@ -1,8 +1,9 @@
+import type { CompiledExpression } from '../expression.js';
 import type Model from '../model.js';
 import type { JsonObject, ModelConstructor, ModelInstance } from '../model-types.js';
 import type { QueryBuilder } from '../query-builder.js';
 import { debug } from '../runtime.js';
-import { columnReference } from '../sql-identifiers.js';
+import { columnReference, effectivePostgresIdentifier } from '../sql-identifiers.js';
 import { SqlAliases, tableReferencesConflict } from './aliases.js';
 
 export interface JoinedTarget {
@@ -33,6 +34,8 @@ export interface RelationJoinInfo extends JsonObject {
 export interface ComplexJoinSpec extends JsonObject {
   joinInfo: RelationJoinInfo;
   _apply?: (...args: unknown[]) => unknown;
+  /** Target fields to load as plain rows, validated by `addComplexJoin()`. */
+  fields?: readonly string[];
   [key: string]: unknown;
 }
 
@@ -226,9 +229,10 @@ export function addSimpleJoin(
   // Mark this relation for result processing
   (builder._simpleJoins ??= Object.create(null))[relationName] = joinInfo;
   // An inline to-one join provides the same data as an earlier default batch
-  // load. Keep explicit _apply callbacks, which can change the loaded result.
+  // load. Keep batch loads with an _apply callback or fields, which change the
+  // loaded result.
   const batch = builder._complexJoins?.[relationName];
-  if (joinInfo.cardinality === 'one' && batch && !batch._apply) {
+  if (joinInfo.cardinality === 'one' && batch && !batch._apply && batch.fields === undefined) {
     delete builder._complexJoins?.[relationName];
   }
   return target;
@@ -270,7 +274,7 @@ export function inlineJoinConflict(
  * @private
  */
 export function addComplexJoin(
-  builder: Pick<QueryBuilder, '_getJoinInfo' | 'tableName' | '_complexJoins'>,
+  builder: Pick<QueryBuilder, '_getJoinInfo' | 'tableName' | '_complexJoins' | '_getRelatedModel'>,
   relationName,
   relationSpec
 ) {
@@ -278,6 +282,18 @@ export function addComplexJoin(
   if (!joinInfo) {
     debug.db(`Warning: Unknown relation '${relationName}' for table '${builder.tableName}'`);
     return;
+  }
+  let fields: readonly string[] | undefined;
+  if ((relationSpec as JsonObject).fields !== undefined) {
+    const target = builder._getRelatedModel(relationName, joinInfo);
+    // Copy the list so later changes to the caller's array are not loaded.
+    fields = Object.freeze([...assertJoinFields(target, relationName, relationSpec.fields)]);
+    const key = target ? joinTargetKeyField(target, joinInfo.targetColumn) : undefined;
+    if (key && target?.schema[key].isSensitive) {
+      throw new TypeError(
+        `getJoin() fields for '${relationName}' cannot be used: the relation joins on the sensitive field '${key}'.`
+      );
+    }
   }
 
   // For complex joins, we'll need to handle them during result processing
@@ -287,6 +303,7 @@ export function addComplexJoin(
   }
   builder._complexJoins[relationName] = {
     ...(relationSpec as JsonObject),
+    ...(fields ? { fields } : {}),
     joinInfo,
   } as ComplexJoinSpec;
 }
@@ -468,6 +485,69 @@ export function getRelatedModel(
   }
 
   return null;
+}
+
+/**
+ * Check a batch join's `fields` option: a non-empty list of persisted,
+ * non-sensitive fields of a registered target model.
+ */
+function assertJoinFields(
+  target: Pick<typeof Model, 'schema' | '_getDbFieldName'> | null,
+  relationName: string,
+  fields: unknown
+): readonly string[] {
+  if (!Array.isArray(fields) || fields.length === 0) {
+    throw new TypeError(`getJoin() fields for '${relationName}' must list at least one field.`);
+  }
+  if (!target) {
+    throw new TypeError(
+      `getJoin() fields for '${relationName}' require a registered target model.`
+    );
+  }
+  for (const field of fields) {
+    const persisted =
+      typeof field === 'string' ? getPersistedRelationField(target, field) : undefined;
+    const expression =
+      !persisted && typeof field === 'string'
+        ? getRelationExpressionField(target, field)
+        : undefined;
+    if (!persisted && !expression) {
+      throw new TypeError(
+        `getJoin() fields for '${relationName}' require persisted or expression fields; received '${String(field)}'.`
+      );
+    }
+    if (persisted?.definition.isSensitive || expression?.isSensitive) {
+      throw new TypeError(
+        `getJoin() does not load sensitive fields; received '${relationName}.${field}'.`
+      );
+    }
+  }
+  return fields as readonly string[];
+}
+
+/**
+ * The target field whose column a relation joins on, if the target declares one.
+ */
+export function joinTargetKeyField(
+  target: Pick<typeof Model, 'schema' | '_getDbFieldName'>,
+  targetColumn: string
+): string | undefined {
+  const column = effectivePostgresIdentifier(targetColumn);
+  return Object.keys(target.schema).find(
+    field =>
+      !target.schema[field].isVirtual &&
+      effectivePostgresIdentifier(target._getDbFieldName(field)) === column
+  );
+}
+
+/** A related model's expression field with the given name, if declared. */
+export function getRelationExpressionField(
+  model: unknown,
+  field: string
+): CompiledExpression | undefined {
+  const lookup = (model as { getExpressionField?: (name: string) => CompiledExpression } | null)
+    ?.getExpressionField;
+  return typeof lookup === 'function' ? lookup.call(model, field) : undefined;
 }
 
 export function getPersistedRelationField(

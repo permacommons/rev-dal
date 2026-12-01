@@ -4,7 +4,8 @@ import type { JsonObject, ProjectedQuery } from '../model-types.js';
 import type { QueryBuilder } from '../query-builder.js';
 import { columnReference } from '../sql-identifiers.js';
 import { SqlResultColumns } from '../sql-results.js';
-import { getPersistedRelationField } from './join-planning.js';
+import { getPersistedRelationField, getRelationExpressionField } from './join-planning.js';
+import { fieldNameList } from './options.js';
 
 /** Compile an independent, terminal projection without model hydration. */
 export function project(
@@ -22,10 +23,7 @@ export function project(
     throw new TypeError('select() cannot be combined with getJoin() or groupBy().');
   }
   const results = new SqlResultColumns();
-  const read = results.select(
-    fields,
-    field => `${builder.tableName}.${builder._readableColumn(field, 'select')}`
-  );
+  const read = results.select(fields, field => builder._readableSql(field, 'select'));
   const snapshot = Object.assign(
     Object.create(Object.getPrototypeOf(builder)),
     builder
@@ -58,9 +56,8 @@ export function projectRelations(
   snapshot._simpleJoins = Object.assign(Object.create(null), builder._simpleJoins);
   const rootFields = [...new Set(fields)];
   const results = new SqlResultColumns();
-  const readRoot = results.select(
-    rootFields,
-    field => `${builder.tableName}.${builder._readableColumn(field, 'selectRelated')}`
+  const readRoot = results.select(rootFields, field =>
+    builder._readableSql(field, 'selectRelated')
   );
   const requested = Object.entries(relations).flatMap(([name, selection]) =>
     selection === undefined ? [] : [{ name, selection, join: snapshot._getJoinInfo(name) }]
@@ -74,6 +71,10 @@ export function projectRelations(
       );
     }
     if (!selection.fields.length) throw new TypeError(`Select at least one field on '${name}'.`);
+    const includeSensitive = fieldNameList(
+      selection.includeSensitive,
+      `selectRelated() relation '${name}': includeSensitive`
+    );
     const target = snapshot._getRelatedModel(name, join);
     if (!target) throw new Error(`Related model not found for relation '${name}'.`);
     const { reference, present } = snapshot._addSimpleJoin(name)!;
@@ -81,17 +82,21 @@ export function projectRelations(
     const marker = results.add(`(${present})`);
     const readFields = results.select(selection.fields, field => {
       const persisted = getPersistedRelationField(target, field);
-      if (!persisted) {
+      const expression = persisted ? undefined : getRelationExpressionField(target, field);
+      if (!persisted && !expression) {
         throw new TypeError(
           `selectRelated() requires a persisted field on '${name}'; received '${field}'.`
         );
       }
-      if (persisted.definition.isSensitive && !selection.includeSensitive?.includes(field)) {
+      const sensitive = persisted ? persisted.definition.isSensitive : expression!.isSensitive;
+      if (sensitive && !includeSensitive.includes(field)) {
         throw new TypeError(
           `Selecting '${name}.${field}' requires the relation's includeSensitive option.`
         );
       }
-      return columnReference(persisted.column, 'configured-identifier', reference);
+      return expression
+        ? expression.render(reference)
+        : columnReference(persisted!.column, 'configured-identifier', reference);
     });
     return {
       name,

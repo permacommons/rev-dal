@@ -34,14 +34,17 @@ export async function runCompositeFeed<
   const tie = table.qualify(builder._readableColumn(tieBreaker, 'chronologicalFeed'));
   // Inspect the database type: a model's string/number declaration cannot
   // establish whether PostgreSQL's text output preserves the cursor boundary.
-  const description = await builder._query(`SELECT ${tie} FROM ${table.sql} LIMIT 0`);
-  const typeId = description.fields[0]?.dataTypeID;
-  // bool, int8, int2, int4, text, bpchar, varchar, numeric, uuid.
-  const exactTextTypes = new Set([16, 20, 21, 23, 25, 1042, 1043, 1700, 2950]);
-  if (!exactTextTypes.has(typeId)) {
-    throw new TypeError(
-      'Composite tie-breaker has an unsupported database type; use text, UUID, integer, numeric, or boolean.'
-    );
+  // toSQL() skips this check, since it does not query the database.
+  if (!builder._capture) {
+    const description = await builder._query(`SELECT ${tie} FROM ${table.sql} LIMIT 0`);
+    const typeId = description.fields[0]?.dataTypeID;
+    // bool, int8, int2, int4, text, bpchar, varchar, numeric, uuid.
+    const exactTextTypes = new Set([16, 20, 21, 23, 25, 1042, 1043, 1700, 2950]);
+    if (!exactTextTypes.has(typeId)) {
+      throw new TypeError(
+        'Composite tie-breaker has an unsupported database type; use text, UUID, integer, numeric, or boolean.'
+      );
+    }
   }
 
   snapshot._where.push({ type: 'raw', sql: `${timestamp} IS NOT NULL AND ${tie} IS NOT NULL` });

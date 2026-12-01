@@ -11,6 +11,7 @@ import type {
   ManifestVirtualFields,
   ModelManifest,
 } from './model-manifest.js';
+import { getRegisteredModelKey } from './model-registry.js';
 import type {
   ChronologicalFeedOptions,
   ChronologicalFeedPage,
@@ -19,6 +20,10 @@ import type {
   CompositeFeedPage,
   DateKeys,
   DeleteOptions,
+  ExplainFormat,
+  ExplainOptions,
+  ExplainResult,
+  FilterableData,
   FilterWhereJoinSpec,
   FilterWhereLiteral,
   FilterWhereOperators,
@@ -26,17 +31,24 @@ import type {
   JsonObject,
   ModelConstructor,
   ModelInstance,
+  NumericFieldName,
   NumericKeys,
+  ProjectedQuery,
+  RelatedComparison,
   RelationOrderOptions,
   RevisionDataRecord,
   RevisionPerDocumentOptions,
   RowLockOptions,
   SelectableData,
+  SqlStatement,
 } from './model-types.js';
+import { withQueryCall } from './query/call-context.js';
+import { collectStatement, type StatementCapture } from './query/capture.js';
 import QueryBuilder, {
   type ModelCorrelationOptions,
   normalizeSortDirection,
 } from './query-builder.js';
+import type { QueryExecutor } from './transaction.js';
 
 /**
  * Shared implementation for the typed {@link ModelConstructor.filterWhere} surface.
@@ -58,6 +70,23 @@ type RevisionLiteral = FilterWhereLiteral<
   RevisionDataRecord,
   FilterWhereOperators<RevisionDataRecord>
 >;
+
+let explainSavepoints = 0;
+const clientQueues = new WeakMap<object, Promise<unknown>>();
+
+/** Run `execute` after earlier calls queued on the same client have settled. */
+function serializeOnClient<T>(client: object, execute: () => Promise<T>): Promise<T> {
+  const previous = clientQueues.get(client) ?? Promise.resolve();
+  const result = previous.then(execute, execute);
+  clientQueues.set(
+    client,
+    result.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return result;
+}
 
 /**
  * Typed facade around the legacy `QueryBuilder`. It injects default
@@ -107,17 +136,19 @@ class FilterWhereBuilder<
     }
   }
 
-  private _createFieldPredicate<K extends keyof TData>(
+  private _createFieldPredicate<K extends keyof FilterableData<TData, TInstance>>(
     field: K,
-    value: FilterWhereLiteral<TData, FilterWhereOperators<TData>>[K],
+    value: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >[K],
     mutate: boolean
   ): Predicate | null {
     if (value === undefined) {
       return null;
     }
 
-    const dbField = this._builder._resolveFieldName(field as string | symbol);
-    this._builder._assertResolvedField(dbField);
+    const dbField = this._builder._filterOperand(field, 'filterWhere');
 
     if (isOperatorToken(value)) {
       return value.build({ builder: this._builder, field: dbField, mutate });
@@ -129,7 +160,12 @@ class FilterWhereBuilder<
   }
 
   private _applyLiteral(
-    literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>> | undefined,
+    literal:
+      | FilterWhereLiteral<
+          FilterableData<TData, TInstance>,
+          FilterWhereOperators<FilterableData<TData, TInstance>>
+        >
+      | undefined,
     mutate: boolean,
     conjunction: 'AND' | 'OR' = 'AND'
   ): this {
@@ -173,8 +209,7 @@ class FilterWhereBuilder<
       return null;
     }
 
-    const dbField = this._builder._resolveFieldName(field as string | symbol);
-    this._builder._assertResolvedField(dbField);
+    const dbField = this._builder._fieldColumn(field, 'revisionData');
 
     if (isOperatorToken(value)) {
       return value.build({ builder: this._builder, field: dbField, mutate });
@@ -185,11 +220,21 @@ class FilterWhereBuilder<
       : this._builder._createPredicate(dbField, '=', value);
   }
 
-  and(literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>>): this {
+  and(
+    literal: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
+  ): this {
     return this._applyLiteral(literal, true, 'AND');
   }
 
-  or(literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>>): this {
+  or(
+    literal: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
+  ): this {
     return this._applyLiteral(literal, false, 'OR');
   }
 
@@ -222,14 +267,42 @@ class FilterWhereBuilder<
     ...fields
   ) => {
     this._ensureRevisionFilters();
-    return this._builder._project(fields) as never;
+    return this._labelProjection('select', this._builder._project(fields)) as never;
   };
 
   selectRelated: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['selectRelated'] =
     options => {
       this._ensureRevisionFilters();
-      return this._builder._projectRelations(options.fields, options.relations) as never;
+      return this._labelProjection(
+        'selectRelated',
+        this._builder._projectRelations(options.fields, options.relations)
+      ) as never;
     };
+
+  /**
+   * Run `execute` as one labeled call, so every statement it sends is logged
+   * with the same call ID and a label naming the model and method. Async, so
+   * errors thrown while preparing the statement still reject the promise.
+   */
+  private async _call<T>(method: string, execute: () => Promise<T>): Promise<T> {
+    const model = getRegisteredModelKey(this._builder.modelClass) ?? this._builder.tableName;
+    return withQueryCall(`${model}.${method}`, execute);
+  }
+
+  private _labelProjection<Row>(
+    method: string,
+    projected: ProjectedQuery<Row>
+  ): ProjectedQuery<Row> {
+    const run = () => this._call(method, () => projected.run());
+    return Object.freeze({
+      run,
+      first: () => this._call(method, () => projected.first()),
+      then: <TResult1 = Readonly<Row>[], TResult2 = never>(
+        onFulfilled?: ((value: Readonly<Row>[]) => TResult1 | PromiseLike<TResult1>) | null,
+        onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+      ) => run().then(onFulfilled, onRejected),
+    });
+  }
 
   /**
    * Get all revisions of a document (current + archived) ordered by revision date.
@@ -298,12 +371,7 @@ class FilterWhereBuilder<
    * @param direction Sort direction
    */
   orderBy(field: Extract<keyof TData, string> | string, direction: 'ASC' | 'DESC' = 'ASC'): this {
-    const dbField = this._builder._resolveFieldName(field);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError('FilterWhereBuilder.orderBy requires a string column reference.');
-    }
-    this._builder.orderBy(dbField, direction);
+    this._builder.orderBy(field, direction);
     return this;
   }
 
@@ -329,10 +397,11 @@ class FilterWhereBuilder<
     return this;
   }
 
-  async sample(count = 1): Promise<TInstance[]> {
-    this._ensureRevisionFilters();
-    const results = await this._builder.sample(count);
-    return results;
+  sample(count = 1): Promise<TInstance[]> {
+    return this._call('sample', () => {
+      this._ensureRevisionFilters();
+      return this._builder.sample(count);
+    });
   }
 
   offset(count: number): this {
@@ -345,13 +414,19 @@ class FilterWhereBuilder<
    *
    * @param options Cursor pagination options.
    */
-  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: CompositeFeedOptions<TData, K>
   ): Promise<CompositeFeedPage<TInstance>>;
-  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]>, TInstance>>;
-  async chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+  chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
+    options: ChronologicalFeedOptions<TData, K> | CompositeFeedOptions<TData, K>
+  ): Promise<ChronologicalFeedPage<NonNullable<TData[K]> | CompositeFeedCursor, TInstance>> {
+    return this._call('chronologicalFeed', () => this._chronologicalFeed(options));
+  }
+
+  private async _chronologicalFeed<K extends Extract<DateKeys<TData>, string>>(
     options: ChronologicalFeedOptions<TData, K> | CompositeFeedOptions<TData, K>
   ): Promise<ChronologicalFeedPage<NonNullable<TData[K]> | CompositeFeedCursor, TInstance>> {
     this._builder._assertNoDistinctOn('chronologicalFeed');
@@ -379,20 +454,14 @@ class FilterWhereBuilder<
       );
     }
 
-    const dbField = this._builder._resolveFieldName(cursorField as string | symbol);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError(
-        'FilterWhereBuilder.chronologicalFeed requires a string column reference.'
-      );
-    }
+    const dbField = this._builder._fieldColumn(cursorField, 'chronologicalFeed');
 
     if (cursor !== undefined && cursor !== null) {
       const operator = direction === 'ASC' ? '>' : '<';
       this._builder._addWhereCondition(dbField, operator, cursor);
     }
 
-    this._builder.orderBy(dbField, direction);
+    this._builder.orderBy(cursorField as string, direction);
     this._builder.limit(normalizedLimit + 1);
 
     const results = await this._builder.run();
@@ -414,26 +483,27 @@ class FilterWhereBuilder<
     };
   }
 
-  getJoin(joinSpec: FilterWhereJoinSpec<TRelations>): this {
-    this._builder.getJoin(joinSpec);
-    return this;
-  }
+  getJoin: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['getJoin'] =
+    joinSpec => {
+      this._builder.getJoin(joinSpec);
+      return this as never;
+    };
 
   whereIn(
-    field: Extract<keyof TData, string>,
+    field: Extract<keyof FilterableData<TData, TInstance>, string>,
     values: unknown[],
     options: { cast?: string } = {}
   ): this {
-    const dbField = this._builder._resolveFieldName(field);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError('FilterWhereBuilder.whereIn requires a string column reference.');
-    }
-    this._builder.whereIn(dbField, values, options);
+    this._builder.whereIn(this._builder._filterOperand(field, 'whereIn'), values, options);
     return this;
   }
 
-  whereRelated(relation: TRelations, field: string, value: unknown, operator = '='): this {
+  whereRelated(
+    relation: TRelations,
+    field: string,
+    value: unknown,
+    operator: RelatedComparison = '='
+  ): this {
     (this._builder as QueryBuilder).whereRelated(relation as string, field, operator, value);
     return this;
   }
@@ -446,64 +516,47 @@ class FilterWhereBuilder<
     return this;
   }
 
-  async run(): Promise<TInstance[]> {
-    this._ensureRevisionFilters();
-    const results = await this._builder.run();
-    return results;
-  }
-
-  async first(): Promise<TInstance | null> {
-    this._ensureRevisionFilters();
-    const result = await this._builder.first();
-    return result ?? null;
-  }
-
-  async count(): Promise<number> {
-    this._ensureRevisionFilters();
-    return this._builder.count();
-  }
-
-  async average(field: Extract<keyof TData, string>): Promise<number | null> {
-    this._ensureRevisionFilters();
-    const dbField = this._builder._resolveFieldName(field);
-    this._builder._assertResolvedField(dbField);
-    if (typeof dbField !== 'string') {
-      throw new TypeError('FilterWhereBuilder.average requires a string column reference.');
-    }
-    return this._builder.average(dbField);
-  }
-
-  groupBy(fields: string | string[]): this {
-    const fieldArray = Array.isArray(fields) ? fields : [fields];
-    const resolvedFields = fieldArray.map(field => {
-      const dbField = this._builder._resolveFieldName(field);
-      this._builder._assertResolvedField(dbField);
-      if (typeof dbField !== 'string') {
-        throw new TypeError('FilterWhereBuilder.groupBy requires string column references.');
-      }
-      return dbField;
+  run(): Promise<TInstance[]> {
+    return this._call('run', () => {
+      this._ensureRevisionFilters();
+      return this._builder.run();
     });
-    this._builder.groupBy(resolvedFields);
+  }
+
+  first(): Promise<TInstance | null> {
+    return this._call('first', async () => {
+      this._ensureRevisionFilters();
+      return (await this._builder.first()) ?? null;
+    });
+  }
+
+  count(): Promise<number> {
+    return this._call('count', () => {
+      this._ensureRevisionFilters();
+      return this._builder.count();
+    });
+  }
+
+  average(field: NumericFieldName<FilterableData<TData, TInstance>>): Promise<number | null> {
+    return this._call('average', async () => {
+      this._ensureRevisionFilters();
+      return this._builder.average(field);
+    });
+  }
+
+  groupBy(fields: string | readonly string[]): this {
+    this._builder.groupBy(fields);
     return this;
   }
 
-  async aggregateGrouped(
+  aggregateGrouped(
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options: { aggregateField?: string } = {}
   ): Promise<Map<string, number>> {
-    this._ensureRevisionFilters();
-    const resolvedOptions = { ...options };
-    if (options.aggregateField) {
-      const dbField = this._builder._resolveFieldName(options.aggregateField);
-      this._builder._assertResolvedField(dbField);
-      if (typeof dbField !== 'string') {
-        throw new TypeError(
-          'FilterWhereBuilder.aggregateGrouped requires a string column reference.'
-        );
-      }
-      resolvedOptions.aggregateField = dbField;
-    }
-    return this._builder.aggregateGrouped(func, resolvedOptions);
+    return this._call('aggregateGrouped', async () => {
+      this._ensureRevisionFilters();
+      return this._builder.aggregateGrouped(func, options);
+    });
   }
 
   /**
@@ -512,21 +565,23 @@ class FilterWhereBuilder<
    * @param field Numeric model field to increment
    * @param options Configure the increment step and returned columns
    */
-  async increment<
+  increment<
     K extends Extract<NumericKeys<TData>, string>,
     R extends Extract<keyof TData, string> = K,
   >(
     field: K,
     options: { by?: number; returning?: R[] } = {}
   ): Promise<{ rowCount: number; rows: Array<Pick<TData, R>> }> {
-    this._ensureRevisionFilters();
-    const result = await (this._builder as QueryBuilder).increment(
-      field as string,
-      options.by ?? 1,
-      { returning: options.returning as string[] | undefined }
-    );
+    return this._call('increment', async () => {
+      this._ensureRevisionFilters();
+      const result = await (this._builder as QueryBuilder).increment(
+        field as string,
+        options.by ?? 1,
+        { returning: options.returning as string[] | undefined }
+      );
 
-    return result as { rowCount: number; rows: Array<Pick<TData, R>> };
+      return result as { rowCount: number; rows: Array<Pick<TData, R>> };
+    });
   }
 
   /**
@@ -535,7 +590,7 @@ class FilterWhereBuilder<
    * @param field Numeric model field to decrement
    * @param options Configure the decrement step and returned columns
    */
-  async decrement<
+  decrement<
     K extends Extract<NumericKeys<TData>, string>,
     R extends Extract<keyof TData, string> = K,
   >(
@@ -546,13 +601,15 @@ class FilterWhereBuilder<
     rows: Array<Pick<TData, R>>;
   }> {
     const amount = options.by ?? 1;
-    return this.increment(field, { ...options, by: -Math.abs(amount) });
+    return this._call('decrement', () =>
+      this.increment(field, { ...options, by: -Math.abs(amount) })
+    );
   }
 
   update: FilterWhereQueryBuilder<TData, TVirtual, TInstance, TRelations>['update'] = (
     data,
     options
-  ) => this._builder.updateMatching(data, options) as never;
+  ) => this._call('update', () => this._builder.updateMatching(data, options)) as never;
 
   /**
    * Delete rows matching the current predicates. Models with revision tracking
@@ -561,9 +618,11 @@ class FilterWhereBuilder<
    *
    * @param options Delete options
    */
-  async delete(options: DeleteOptions = {}): Promise<number> {
-    this._ensureRevisionFilters();
-    return this._builder.delete(options);
+  delete(options: DeleteOptions = {}): Promise<number> {
+    return this._call('delete', () => {
+      this._ensureRevisionFilters();
+      return this._builder.delete(options);
+    });
   }
 
   /**
@@ -573,9 +632,122 @@ class FilterWhereBuilder<
    * @param id Record ID
    * @param options Delete options
    */
-  async deleteById(id: string, options: DeleteOptions = {}): Promise<number> {
-    this._builder._addWhereCondition('id', '=', id);
-    return this.delete(options);
+  deleteById(id: string, options: DeleteOptions = {}): Promise<number> {
+    return this._call('deleteById', () => {
+      this._builder._addWhereCondition('id', '=', id);
+      return this.delete(options);
+    });
+  }
+
+  /**
+   * Return the statement a terminal method would send, without sending it.
+   * The callback receives a copy of this query and runs one terminal method on
+   * it; without a callback, the statement is the one `run()` would send. This
+   * query is left unchanged.
+   *
+   * @param execute Runs a terminal method on the copy it receives.
+   */
+  async toSQL(execute?: (query: this) => PromiseLike<unknown>): Promise<SqlStatement> {
+    return (await this._captureStatement(execute)).statement;
+  }
+
+  /**
+   * Run `EXPLAIN` on the statement {@link toSQL} would return, on the same
+   * transaction client, and return the plan. With `analyze`, statements that
+   * write or lock rows run inside a savepoint that is rolled back afterwards,
+   * within the query's transaction or a new one.
+   *
+   * @param execute Optional callback selecting the terminal method, as for `toSQL()`.
+   * @param options `analyze` and `format`.
+   */
+  explain<Format extends ExplainFormat = 'text'>(
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
+  explain<Format extends ExplainFormat = 'text'>(
+    execute: (query: this) => PromiseLike<unknown>,
+    options?: ExplainOptions<Format>
+  ): Promise<ExplainResult<Format>>;
+  explain(
+    executeOrOptions?: ((query: this) => PromiseLike<unknown>) | ExplainOptions,
+    maybeOptions?: ExplainOptions
+  ): Promise<string | JsonObject[]> {
+    const execute = typeof executeOrOptions === 'function' ? executeOrOptions : undefined;
+    const options =
+      (typeof executeOrOptions === 'function' ? maybeOptions : executeOrOptions) ?? {};
+    return this._call('explain', async () => {
+      const { analyze = false, format = 'text' } = options;
+      if (format !== 'text' && format !== 'json') {
+        throw new TypeError("explain() format must be 'text' or 'json'.");
+      }
+      const { statement, transaction } = await this._captureStatement(execute);
+      const dal = this._builder.dal;
+      const text = `EXPLAIN (${analyze ? 'ANALYZE, ' : ''}FORMAT ${format.toUpperCase()}) ${statement.text}`;
+      const params = [...statement.params];
+      const explainOn = (client: QueryExecutor | null) =>
+        dal.query<{ 'QUERY PLAN': unknown }>(text, params, client);
+
+      // Generated reads start with SELECT; claims, updates and deletes do not.
+      const changesRows =
+        !/^SELECT\b/.test(statement.text) || /\bFOR UPDATE\b/.test(statement.text);
+      let result: Awaited<ReturnType<typeof explainOn>>;
+      if (analyze && changesRows) {
+        // Savepoints on one client nest by name, so overlapping sequences
+        // could roll back each other's savepoint and let a write survive. Run
+        // them one at a time per client, each under its own name.
+        const rolledBack = (client: QueryExecutor) =>
+          serializeOnClient(client, async () => {
+            const savepoint = `__rev_dal_explain_${++explainSavepoints}`;
+            await dal.query(`SAVEPOINT ${savepoint}`, [], client);
+            try {
+              return await explainOn(client);
+            } finally {
+              await dal.query(`ROLLBACK TO SAVEPOINT ${savepoint}`, [], client);
+              await dal.query(`RELEASE SAVEPOINT ${savepoint}`, [], client);
+            }
+          });
+        if (transaction) {
+          result = await rolledBack(transaction);
+        } else if (typeof dal.transaction === 'function') {
+          result = await dal.transaction(rolledBack);
+        } else {
+          throw new TypeError(
+            'explain({ analyze: true }) of this statement requires a transaction.'
+          );
+        }
+      } else {
+        result = await explainOn(transaction);
+      }
+
+      const plans = result.rows.map(row => row['QUERY PLAN']);
+      return format === 'json' ? (plans[0] as JsonObject[]) : plans.map(String).join('\n');
+    });
+  }
+
+  private async _captureStatement(
+    execute?: (query: this) => PromiseLike<unknown>
+  ): Promise<{ statement: SqlStatement; transaction: QueryExecutor | null }> {
+    const fork = this._fork();
+    const capture: StatementCapture = {};
+    fork._builder._capture = capture;
+    const statement = await collectStatement(capture, () => (execute ? execute(fork) : fork.run()));
+    return { statement, transaction: capture.transaction ?? null };
+  }
+
+  /**
+   * Copy this query, including its revision scope, for {@link toSQL}.
+   */
+  private _fork(): this {
+    const fork = new (
+      this.constructor as new (
+        builder: QueryBuilder<TData, TVirtual, TInstance, TRelations>,
+        hasRevisions: boolean
+      ) => this
+    )(this._builder._fork(), this._hasRevisions);
+    fork._includeDeleted = this._includeDeleted;
+    fork._includeStale = this._includeStale;
+    fork._revisionFiltersApplied = this._revisionFiltersApplied;
+    fork._revisionScope = [...this._revisionScope];
+    return fork;
   }
 
   then<TResult1 = TInstance[], TResult2 = never>(
@@ -618,7 +790,10 @@ function createFilterWhereMethod<
    */
   function filterWhere(
     this: ModelConstructor<TData, TVirtual, TInstance, TRelations> & ModelRuntime<TData, TVirtual>,
-    literal: FilterWhereLiteral<TData, FilterWhereOperators<TData>>
+    literal: FilterWhereLiteral<
+      FilterableData<TData, TInstance>,
+      FilterWhereOperators<FilterableData<TData, TInstance>>
+    >
   ) {
     const builder = new QueryBuilder<TData, TVirtual, TInstance, TRelations>(this, this.dal);
     return new FilterWhereBuilder<TData, TVirtual, TInstance, TRelations>(
