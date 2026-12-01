@@ -143,8 +143,10 @@ computes after a row is loaded and which queries cannot use.
 - **Columns through `col()` only.** `col()` names a persisted schema field of
   the same model and renders its column qualified for wherever the query uses
   the expression, including joined relations. The `sql` tag accepts only
-  `col()` references as interpolations; write constants in the SQL text. An
-  expression cannot reference another expression field.
+  `col()` references as interpolations; write constants in the SQL text.
+  Naming one of the model's columns directly in the text throws, since only
+  `col()` lets rev-dal qualify the column and know whether it is sensitive.
+  An expression cannot reference another expression field.
 - **No query-time values.** The text cannot contain `$n` placeholders. An
   expression that needs a value chosen at query time belongs in
   [SQL](#when-to-use-sql).
@@ -154,8 +156,8 @@ computes after a row is loaded and which queries cannot use.
   allowed, as for sensitive fields.
 
 Declarations are checked when the model initializes: unknown or virtual
-fields in `col()`, placeholders, other interpolations and names that clash with
-a schema field or relation throw. `toSQL()` shows each expression where it is
+fields in `col()`, columns named directly, placeholders, other interpolations
+and names that clash with a schema field or relation throw. `toSQL()` shows each expression where it is
 used, wrapped in parentheses.
 
 #### Relation aggregates

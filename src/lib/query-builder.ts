@@ -187,6 +187,8 @@ export type ModelCorrelationOptions<Target, Outer extends JsonObject> = Correlat
  * - `limit` - cap the number of related records per parent row
  * - `orderBy` / `asc` / `desc` - sort related records
  */
+const AGGREGATE_FUNCTIONS = new Set(['COUNT', 'AVG', 'SUM', 'MIN', 'MAX']);
+
 /** Comparisons `whereRelated()` accepts; the value is always a bound parameter. */
 const RELATED_COMPARISONS = new Set([
   '=',
@@ -493,6 +495,20 @@ class QueryBuilder<
     return column;
   }
 
+  /**
+   * Accept a field or column name given to a legacy builder method: a plain
+   * identifier, which field mappings may still resolve. Expressions and
+   * qualified references are rejected.
+   */
+  _plainField(field: unknown, operation: string): string {
+    if (typeof field !== 'string' || !isConfiguredIdentifier(field)) {
+      throw new TypeError(
+        `${operation}() requires a field or column name; received '${String(field)}'.`
+      );
+    }
+    return field;
+  }
+
   /** The expression field of this model with the given name, if declared. */
   _expressionField(field: unknown): CompiledExpression | undefined {
     if (typeof field !== 'string') return undefined;
@@ -658,7 +674,7 @@ class QueryBuilder<
    * @returns {QueryBuilder} This instance for chaining
    */
   containsJsonb(field: string, value: JsonObject): this {
-    this._addWhereCondition(field, '@>', value, {
+    this._addWhereCondition(this._plainField(field, 'containsJsonb'), '@>', value, {
       cast: 'jsonb',
       serializeValue: JSON.stringify,
     });
@@ -672,7 +688,7 @@ class QueryBuilder<
    * @returns {QueryBuilder} This instance for chaining
    */
   hasFields(field: string, key: string): this {
-    this._addWhereCondition(field, '?', key);
+    this._addWhereCondition(this._plainField(field, 'hasFields'), '?', key);
     return this;
   }
 
@@ -701,7 +717,9 @@ class QueryBuilder<
     }
 
     const valueTransform = placeholder => `(${renderParameterCast(placeholder, cast)})`;
-    this._addWhereCondition(field, '= ANY', values, { valueTransform });
+    const operand =
+      field instanceof ExpressionReference ? field : this._plainField(field, 'whereIn');
+    this._addWhereCondition(operand, '= ANY', values, { valueTransform });
     return this;
   }
 
@@ -1406,6 +1424,9 @@ class QueryBuilder<
     func: 'COUNT' | 'AVG' | 'SUM' | 'MIN' | 'MAX',
     options: { aggregateField?: string } = {}
   ): Promise<Map<string, number>> {
+    if (!AGGREGATE_FUNCTIONS.has(func)) {
+      throw new TypeError('aggregateGrouped() supports COUNT, AVG, SUM, MIN and MAX.');
+    }
     this._assertNoDistinctOn('aggregateGrouped');
     if (this._forUpdate) throw new TypeError('forUpdate() requires a row query.');
     try {

@@ -141,6 +141,13 @@ const rejected: Array<[string, () => unknown, RegExp]> = [
   ['groupBy expression', () => Posts().filterWhere({}).groupBy('lower(id)'), /groupBy\(\)/],
   ['whereIn expression', () => Posts().filterWhere({}).whereIn('lower(id)', ['p1']), /whereIn/],
   ['contains', () => Posts().orderBy('id').contains(injected, 'a'), /contains\(\)/],
+  ['legacy whereIn', () => Posts().orderBy('id').whereIn(injected, ['p1']), /whereIn\(\)/],
+  [
+    'legacy containsJsonb',
+    () => Posts().orderBy('id').containsJsonb(injected, {}),
+    /containsJsonb\(\)/,
+  ],
+  ['legacy hasFields', () => Posts().orderBy('id').hasFields(injected, 'k'), /hasFields\(\)/],
   [
     'whereRelated field',
     () => Posts().filterWhere({}).whereRelated('author', 'display_name', 'Ann'),
@@ -197,6 +204,10 @@ test('aggregate fields must be model fields', async () => {
     /aggregateGrouped\(\)/
   );
   await assert.rejects(Posts().filterWhere({ id: 'p1' }).increment('score + 1'), /increment\(\)/);
+  await assert.rejects(
+    Posts().filterWhere({}).groupBy('authorId').aggregateGrouped('COUNT(*) FROM fn_posts; --'),
+    /aggregateGrouped\(\) supports COUNT, AVG, SUM, MIN and MAX/
+  );
   assert.equal(statements.length, before);
 });
 

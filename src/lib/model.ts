@@ -25,6 +25,7 @@ import type {
   SaveOptions,
   UpsertOptions,
 } from './model-types.js';
+import { fieldNameList } from './query/options.js';
 import QueryBuilder from './query-builder.js';
 import type { ModelConstructorLike } from './revision.js';
 import revision from './revision.js';
@@ -1088,6 +1089,11 @@ class Model<TData extends JsonObject = JsonObject, TVirtual extends JsonObject =
     data: Partial<TData>,
     options: UpsertOptions<TData>
   ): Promise<ModelInstance<TData, TVirtual>> {
+    options = {
+      ...options,
+      updateSensitive: fieldNameList(options.updateSensitive, 'upsert() updateSensitive'),
+      includeSensitive: fieldNameList(options.includeSensitive, 'upsert() includeSensitive'),
+    } as UpsertOptions<TData>;
     const insert = conflictInsert(this, data, options, 'Upsert', checkField => {
       const { updateFields } = options;
       if (

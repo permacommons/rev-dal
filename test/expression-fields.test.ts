@@ -227,6 +227,17 @@ test('sensitive expressions require includeSensitive', () => {
         .getJoin({ author: { fields: ['emailDomain'] } }),
     /sensitive/
   );
+  // A string is not a list: 'emailDomain' must not authorize 'email'.
+  assert.throws(
+    () =>
+      Posts()
+        .filterWhere({})
+        .selectRelated({
+          fields: ['id'],
+          relations: { author: { fields: ['email'], includeSensitive: 'emailDomain' as never } },
+        }),
+    /includeSensitive must be an array of field names/
+  );
 });
 
 test('the statement shows each expression qualified by its table', async () => {
@@ -259,6 +270,19 @@ test('declarations are checked when the model initializes', () => {
     declare({ title: types.expression(({ sql, col }) => sql`${col('id')}`) }),
     /clashes with a field or relation/
   );
+  // Sensitivity is derived from col(), so columns named directly are rejected.
+  assert.throws(
+    declare({ x: types.expression(({ sql }) => sql`upper(title)`) }),
+    /references 'title' directly; use col\('title'\)/
+  );
+  assert.throws(
+    declare({ x: types.expression(({ sql }) => sql`upper(ex_posts."author_id")`) }),
+    /references 'author_id' directly/
+  );
+  // Names inside string literals and function names are not column references.
+  declare({
+    labeled: types.expression(({ sql, col }) => sql`${col('id')} || ' title' || upper('x')`),
+  })();
 });
 
 test('aggregates return sensitive values only with includeSensitive', async () => {

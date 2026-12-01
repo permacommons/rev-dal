@@ -5,6 +5,7 @@ import type { QueryBuilder } from '../query-builder.js';
 import { columnReference } from '../sql-identifiers.js';
 import { SqlResultColumns } from '../sql-results.js';
 import { getPersistedRelationField, getRelationExpressionField } from './join-planning.js';
+import { fieldNameList } from './options.js';
 
 /** Compile an independent, terminal projection without model hydration. */
 export function project(
@@ -70,6 +71,10 @@ export function projectRelations(
       );
     }
     if (!selection.fields.length) throw new TypeError(`Select at least one field on '${name}'.`);
+    const includeSensitive = fieldNameList(
+      selection.includeSensitive,
+      `selectRelated() relation '${name}': includeSensitive`
+    );
     const target = snapshot._getRelatedModel(name, join);
     if (!target) throw new Error(`Related model not found for relation '${name}'.`);
     const { reference, present } = snapshot._addSimpleJoin(name)!;
@@ -84,7 +89,7 @@ export function projectRelations(
         );
       }
       const sensitive = persisted ? persisted.definition.isSensitive : expression!.isSensitive;
-      if (sensitive && !selection.includeSensitive?.includes(field)) {
+      if (sensitive && !includeSensitive.includes(field)) {
         throw new TypeError(
           `Selecting '${name}.${field}' requires the relation's includeSensitive option.`
         );

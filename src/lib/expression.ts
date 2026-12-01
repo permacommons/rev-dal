@@ -132,6 +132,97 @@ const helpers: ExpressionHelpers = {
 };
 
 /**
+ * Identifiers in an expression's SQL text, outside string literals, comments,
+ * function names and casts. Interpolations are treated as separators.
+ */
+function sqlIdentifiers(strings: readonly string[]): string[] {
+  const text = strings.join('\u0000');
+  const identifiers: string[] = [];
+  let i = 0;
+  const nextNonSpace = (from: number) => {
+    let j = from;
+    while (j < text.length && /\s/.test(text[j])) j++;
+    return text[j];
+  };
+  while (i < text.length) {
+    const char = text[i];
+    if (char === "'") {
+      // String literal, with '' as an escaped quote.
+      i++;
+      while (i < text.length && !(text[i] === "'" && text[i + 1] !== "'")) {
+        i += text[i] === "'" ? 2 : 1;
+      }
+      i++;
+    } else if (char === '$') {
+      // Dollar-quoted string: $tag$ … $tag$.
+      const tag = /^\$[A-Za-z_]*\$/.exec(text.slice(i))?.[0];
+      if (!tag) {
+        i++;
+        continue;
+      }
+      const end = text.indexOf(tag, i + tag.length);
+      i = end === -1 ? text.length : end + tag.length;
+    } else if (char === '-' && text[i + 1] === '-') {
+      const end = text.indexOf('\n', i);
+      i = end === -1 ? text.length : end;
+    } else if (char === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end === -1 ? text.length : end + 2;
+    } else if (char === '"') {
+      let j = i + 1;
+      let name = '';
+      while (j < text.length) {
+        if (text[j] === '"' && text[j + 1] === '"') {
+          name += '"';
+          j += 2;
+        } else if (text[j] === '"') {
+          break;
+        } else {
+          name += text[j++];
+        }
+      }
+      if (nextNonSpace(j + 1) !== '(') identifiers.push(name);
+      i = j + 1;
+    } else if (/[A-Za-z_\u0080-\uFFFF]/.test(char)) {
+      const match = /^[A-Za-z_\u0080-\uFFFF][\w$\u0080-\uFFFF]*/.exec(text.slice(i))![0];
+      const isCast = text.slice(Math.max(0, i - 2), i) === '::';
+      if (!isCast && nextNonSpace(i + match.length) !== '(') {
+        identifiers.push(match.toLowerCase());
+      }
+      i += match.length;
+    } else {
+      i++;
+    }
+  }
+  return identifiers;
+}
+
+/**
+ * Reject column names written directly in an expression's SQL text. Columns
+ * must come through col(), which qualifies them and lets sensitivity follow
+ * the fields they read.
+ */
+function assertNoDirectColumns(
+  name: string,
+  strings: readonly string[],
+  model: ExpressionModel
+): void {
+  const fieldsByColumn = new Map<string, string>();
+  for (const [field, definition] of Object.entries(model.schema)) {
+    if (definition.isVirtual) continue;
+    fieldsByColumn.set(effectivePostgresIdentifier(model._getDbFieldName(field)), field);
+  }
+  for (const identifier of sqlIdentifiers(strings)) {
+    const field = fieldsByColumn.get(identifier);
+    if (field !== undefined) {
+      throw new TypeError(
+        `Expression field '${name}' references '${identifier}' directly; use col('${field}') so its table and sensitivity are known.`
+      );
+    }
+  }
+}
+
+/**
  * Build an expression declaration once and check it against the model: every
  * `col()` must name a persisted schema field, and the SQL text cannot contain
  * parameter placeholders, since expression fields take no query-time values.
@@ -153,6 +244,7 @@ export function compileExpression(
       `Expression field '${name}' cannot contain parameter placeholders; expression fields take no query-time values.`
     );
   }
+  assertNoDirectColumns(name, result.strings, model);
   const fields = result.columns.map(column => column[columnMarker]);
   for (const field of fields) {
     const definition = Object.hasOwn(model.schema, field) ? model.schema[field] : undefined;
