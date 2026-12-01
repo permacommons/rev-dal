@@ -45,8 +45,14 @@ export interface RelationDefinition {
     sourceColumn?: string;
     targetColumn?: string;
   };
-  /** Lazy model reference. If provided, targetTable is derived from target().tableName */
-  target?: () => unknown;
+  /**
+   * Lazy model reference. If provided, targetTable is derived from target().tableName.
+   *
+   * Declared as returning `void` so that checking a manifest against this type
+   * does not resolve the target's model type. Two manifests whose relations
+   * target each other would otherwise be circular.
+   */
+  target?: () => void;
 }
 
 /**

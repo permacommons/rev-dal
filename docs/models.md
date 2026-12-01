@@ -468,6 +468,8 @@ const reviews = await Review.filterWhere({ thingID: thing.id }).run();
 
 The manifest exports a typed reference function that returns a lazy proxy. The actual model is resolved at runtime after bootstrap completes.
 
+Relations may target each other in both directions, for example a thread's `comments` and a comment's `thread`, with each reference function returning its `ManifestModel` type. Both relations keep their target's field types for joins, `whereRelated()` and relation aggregates.
+
 ### What Goes Where?
 
 **Manifests** (`models/manifests/`) contain:
