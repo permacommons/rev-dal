@@ -46,9 +46,7 @@ type FilterWhereCapable<
   TVirtual extends JsonObject,
   TInstance extends VersionedModelInstance<TData, TVirtual>,
 > = {
-  filterWhere?: (
-    literal: JsonObject
-  ) => FilterWhereQueryBuilder<TData, TVirtual, TInstance, string>;
+  filterWhere?(literal: JsonObject): FilterWhereQueryBuilder<TData, TVirtual, TInstance, string>;
 };
 
 export interface RevisionHelpers {

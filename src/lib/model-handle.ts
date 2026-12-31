@@ -6,7 +6,7 @@ import type {
   ModelManifest,
   RelationKeyCheck,
 } from './model-manifest.js';
-import type { JsonObject, ModelConstructor, ModelInstance } from './model-types.js';
+import type { JsonObject, Method, ModelConstructor, ModelInstance } from './model-types.js';
 
 type BootstrapModule = {
   getModel<TRecord extends JsonObject = JsonObject, TVirtual extends JsonObject = JsonObject>(
@@ -167,7 +167,7 @@ export function createModelReference<
   TInstance extends ModelInstance<TRecord, TVirtual> = ModelInstance<TRecord, TVirtual>,
 >(
   tableName: string,
-  staticMethods: Record<string, (...args: unknown[]) => unknown> = {},
+  staticMethods: StaticMethodsMap = {},
   staticProperties: Record<string, unknown> = {}
 ): ModelHandle<TRecord, TVirtual, TInstance> {
   const handle: Record<string | symbol, unknown> = {};
@@ -260,7 +260,7 @@ export function createModelReference<
   return proxy;
 }
 
-type StaticMethodsMap = Record<string, (...args: unknown[]) => unknown>;
+type StaticMethodsMap = Record<string, Method>;
 type StaticPropertiesMap = Record<string, unknown>;
 
 /**

@@ -59,8 +59,8 @@ revision with the stored row from before the edit.
 
 ### Type Tests
 
-The source, declaration build, and type tests enable `strictNullChecks` and
-`noImplicitThis`.
+The source, declaration build, and type tests enable `strictNullChecks`,
+`strictFunctionTypes` and `noImplicitThis`.
 
 Type-level checks live under `test/types/`. A few live under
 `test/types-nonstrict/`, compiled without `strict` or `strictNullChecks`, as
