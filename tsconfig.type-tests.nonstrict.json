@@ -5,7 +5,8 @@
     "noEmit": true,
     "rootDir": ".",
     "strict": false,
-    "strictNullChecks": false
+    "strictNullChecks": false,
+    "strictFunctionTypes": false
   },
   "include": ["test/types-nonstrict/**/*.ts"]
 }

@@ -69,10 +69,15 @@ export type CompositeFeedOptions<
   cursor?: CompositeFeedCursor;
 };
 
+/**
+ * A function with any parameter types. Method syntax makes parameters compare
+ * bivariantly, so functions with specific parameters match under
+ * `strictFunctionTypes`, while unannotated ones are still typed as `unknown`.
+ */
+export type Method<TResult = unknown> = { method(...args: unknown[]): TResult }['method'];
+
 type OperatorResultForKey<TOps, K extends PropertyKey> = {
-  [P in keyof TOps]: TOps[P] extends (
-    ...args: unknown[]
-  ) => FilterWhereOperator<infer Keys, infer TValue>
+  [P in keyof TOps]: TOps[P] extends Method<FilterWhereOperator<infer Keys, infer TValue>>
     ? K extends Keys
       ? FilterWhereOperator<K, TValue>
       : never
@@ -414,10 +419,9 @@ export interface ProjectedQuery<Row> extends PromiseLike<Readonly<Row>[]> {
   first(): Promise<Readonly<Row> | null>;
 }
 
-export type InstanceMethod<TInstance extends ModelInstance = ModelInstance> = (
-  this: TInstance,
-  ...args: unknown[]
-) => unknown;
+export type InstanceMethod<TInstance extends ModelInstance = ModelInstance> = {
+  method(this: TInstance, ...args: unknown[]): unknown;
+}['method'];
 
 /**
  * A relation with a typed `target()`: the target model and the target field
@@ -521,7 +525,7 @@ export interface ModelViewFetchOptions<
   TRelations extends string = string,
 > {
   includeSensitive?: Extract<keyof TData, string>[];
-  configure?: (builder: ModelViewBuilder<TData, TVirtual, TInstance, TRelations>) => void;
+  configure?(builder: ModelViewBuilder<TData, TVirtual, TInstance, TRelations>): void;
 }
 
 /**

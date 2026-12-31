@@ -91,7 +91,7 @@ export interface NormalizedRelationConfig extends JsonObject {
 type RevisionHandlerName = 'newRevision' | 'deleteAllRevisions';
 
 type RevisionHandlerMap<TInstance extends ModelInstanceCore<JsonObject, JsonObject>> = Partial<
-  Record<RevisionHandlerName, (this: TInstance, ...args: unknown[]) => unknown>
+  Record<RevisionHandlerName, { method(this: TInstance, ...args: unknown[]): unknown }['method']>
 >;
 
 function conflictInsert<TData extends JsonObject, TVirtual extends JsonObject>(

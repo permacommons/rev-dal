@@ -19,10 +19,10 @@ import type {
   RelationKeyCheck,
 } from './model-manifest.js';
 import { getAllManifests, getManifest, registerManifest } from './model-registry.js';
-import type { DataAccessLayer, InstanceMethod, JsonObject } from './model-types.js';
+import type { DataAccessLayer, InstanceMethod, JsonObject, Method } from './model-types.js';
 import revision from './revision.js';
 
-const filterWhereStaticsByTable = new Map<string, ReturnType<typeof createFilterWhereStatics>>();
+const filterWhereStaticsByTable = new Map<string, object>();
 
 interface CreateModelOptions {
   staticProperties?: Record<string, unknown>;
@@ -30,7 +30,7 @@ interface CreateModelOptions {
 
 type EmptyRecord = Record<never, never>;
 type EmptyInstanceMethods = Record<never, InstanceMethod>;
-type MethodRecord = Record<string, (...args: unknown[]) => unknown>;
+type MethodRecord = Record<string, Method>;
 
 type ModelConstructorWithStatics<
   Manifest extends ModelManifest,
